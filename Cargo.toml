@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/dsp", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/prash-p/sounds-good"
+rust-version = "1.85"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The DSP must stay fast even in debug builds, otherwise a debug run of the app
+# glitches and tells you nothing about real behaviour.
+[profile.dev.package.sounds-good-dsp]
+opt-level = 3
