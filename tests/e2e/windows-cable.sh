@@ -64,6 +64,9 @@ echo "in loopback from the playback end: $LOOPBACK_PEAK"
 RECORDING_PEAK=$(hears "CABLE Output")
 echo "from the recording end:            $RECORDING_PEAK"
 
+echo "== what the cable and Windows cost by themselves"
+target/release/examples/transit.exe "CABLE Output" || echo "(could not be measured)"
+
 FAILED=0
 ran=0
 loop() { # loop CAPTURE-ID RECORD-FROM

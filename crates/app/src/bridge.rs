@@ -86,7 +86,7 @@ pub fn bridge(cfg: BridgeConfig, shared: Arc<Shared>) -> (CaptureSide, PlaybackS
         filling: true,
         filling_frames: 0,
         has_run: false,
-        max_out_block: 0,
+        out_block: RecentMax::new(cfg.out_rate as usize),
         fill_average: 0.0,
     };
     (capture, playback)
@@ -134,8 +134,44 @@ pub struct PlaybackSide {
     filling: bool,
     filling_frames: u64,
     has_run: bool,
-    max_out_block: usize,
+    out_block: RecentMax,
     fill_average: f64,
+}
+
+/// The largest playback block of the last second or two. Not of all time:
+/// some systems ask for one oversized block to begin with (Windows fills its
+/// whole buffer once), and that must not set the buffering for good.
+struct RecentMax {
+    window: usize,
+    seen: usize,
+    current: usize,
+    previous: usize,
+}
+
+impl RecentMax {
+    fn new(window: usize) -> Self {
+        Self {
+            window,
+            seen: 0,
+            current: 0,
+            previous: 0,
+        }
+    }
+
+    fn update(&mut self, frames: usize) -> usize {
+        self.current = self.current.max(frames);
+        self.seen += frames;
+        if self.seen >= self.window {
+            self.seen = 0;
+            self.previous = self.current;
+            self.current = frames;
+        }
+        self.get()
+    }
+
+    fn get(&self) -> usize {
+        self.current.max(self.previous)
+    }
 }
 
 impl PlaybackSide {
@@ -146,7 +182,7 @@ impl PlaybackSide {
         // One playback block must be there in full; capture arrives in
         // blocks, so on average half a capture block more is there; the
         // safety margin covers callbacks that fire late.
-        self.max_out_block as f64 * step
+        self.out_block.get() as f64 * step
             + self.link.capture_block.load(Relaxed) as f64 / 2.0
             + self.cfg.safety_ms as f64 / 1000.0 * self.cfg.in_rate as f64
     }
@@ -161,7 +197,7 @@ impl PlaybackSide {
             return;
         }
         self.audio.sync(&mut self.processor);
-        self.max_out_block = self.max_out_block.max(frames);
+        self.out_block.update(frames);
 
         let target = self.target_fill();
         let mut avail = self.consumer.slots() / in_ch;
@@ -424,6 +460,44 @@ mod tests {
 
     fn clean_step(rate: u32) -> f32 {
         0.5 * 2.0 * std::f32::consts::PI * 1000.0 / rate as f32 * 1.05
+    }
+
+    #[test]
+    fn recent_max_forgets_an_old_peak() {
+        let mut recent = RecentMax::new(48_000);
+        assert_eq!(recent.update(1056), 1056);
+        // Still remembered within the next second ...
+        for _ in 0..150 {
+            assert_eq!(recent.update(480), 1056);
+        }
+        // ... and gone after two.
+        for _ in 0..100 {
+            recent.update(480);
+        }
+        assert_eq!(recent.get(), 480);
+        assert_eq!(recent.update(512), 512);
+    }
+
+    #[test]
+    fn one_oversized_first_block_does_not_set_the_buffering_for_good() {
+        // What Windows does: the whole device buffer is asked for once, then
+        // one period at a time.
+        let mut plain = Sim::new(stereo(48_000, 48_000), 480, 480);
+        plain.run(20.0);
+
+        let mut sim = Sim::new(stereo(48_000, 48_000), 480, 480);
+        sim.playback_block = 1056;
+        sim.run(0.03);
+        sim.playback_block = 480;
+        sim.run(20.0);
+        assert_eq!(sim.dropouts(), 0);
+        assert!(
+            sim.buffered_ms() < plain.buffered_ms() + 2.0,
+            "{} ms buffered, {} ms without the large block",
+            sim.buffered_ms(),
+            plain.buffered_ms()
+        );
+        assert!(max_step(&sim.out[sim.out.len() - 96_000..], 2) <= clean_step(48_000));
     }
 
     #[test]

@@ -122,11 +122,25 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
             // system audio is sent on purpose. Guessing anything else (the
             // default input is usually a microphone) could send a live
             // microphone to the speakers.
+            //
+            // When the default output is a virtual cable, its recording end
+            // is the place to listen: the device of the same driver, named
+            // alike after the bracket ("CABLE Output (VB-Audio Virtual
+            // Cable)" for "CABLE Input (VB-Audio Virtual Cable)"). Capturing
+            // the playback end in loopback comes second; on the one Windows
+            // machine this was measured on, that gave silence.
             let default_virtual_out = default_out
                 .as_deref()
                 .and_then(find)
-                .filter(|(d, _, name)| OUTPUTS_CAN_BE_CAPTURED && can_capture(d) && looks_virtual(name));
-            default_virtual_out
+                .filter(|(_, _, name)| looks_virtual(name));
+            let recording_end = default_virtual_out.and_then(|(_, _, out_name)| {
+                let driver = out_name.rfind('(').map(|at| &out_name[at..])?;
+                devices
+                    .iter()
+                    .find(|(d, _, name)| d.supports_input() && looks_virtual(name) && name.ends_with(driver))
+            });
+            recording_end
+                .or_else(|| default_virtual_out.filter(|(d, _, _)| OUTPUTS_CAN_BE_CAPTURED && can_capture(d)))
                 .or_else(|| {
                     devices
                         .iter()
