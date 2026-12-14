@@ -27,6 +27,11 @@ use crate::shared::{Shared, Status};
 /// (WASAPI loopback). Elsewhere capture needs a real input device.
 const OUTPUTS_CAN_BE_CAPTURED: bool = cfg!(windows);
 
+/// With ALSA, one name ("default", "pipewire", ...) stands for both a
+/// playback and an unrelated capture endpoint. Everywhere else, the same id
+/// on both sides means the sound would be fed back into itself.
+const SAME_ID_MEANS_FEEDBACK: bool = !cfg!(target_os = "linux");
+
 const STREAM_TIMEOUT: Option<Duration> = Some(Duration::from_secs(5));
 
 fn name_of(device: &cpal::Device) -> String {
@@ -132,6 +137,7 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
         bail!("\"{}\" cannot be captured from", capture.2);
     }
 
+    let feeds_back = |id: &String| SAME_ID_MEANS_FEEDBACK && *id == capture.1;
     let output = match &settings.output_device {
         Some(id) => find(id).ok_or_else(|| anyhow!("the output device is not connected"))?,
         None => {
@@ -140,12 +146,12 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
             let default = default_out
                 .as_deref()
                 .and_then(find)
-                .filter(|(d, id, name)| d.supports_output() && *id != capture.1 && !looks_virtual(name));
+                .filter(|(d, id, name)| d.supports_output() && !feeds_back(id) && !looks_virtual(name));
             default
                 .or_else(|| {
                     devices
                         .iter()
-                        .find(|(d, id, name)| d.supports_output() && *id != capture.1 && !looks_virtual(name))
+                        .find(|(d, id, name)| d.supports_output() && !feeds_back(id) && !looks_virtual(name))
                 })
                 .ok_or_else(|| anyhow!("choose the speakers or headphones to play on"))?
         }
@@ -153,7 +159,7 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
     if !output.0.supports_output() {
         bail!("\"{}\" cannot play audio", output.2);
     }
-    if output.1 == capture.1 {
+    if feeds_back(&output.1) {
         bail!(
             "capture and playback are both set to \"{}\"; that would feed the sound back into \
              itself. Send system audio to a different (virtual or unused) output and capture that",
@@ -345,7 +351,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         output_config.sample_rate
     );
     shared.set_status(Status::Running(format!(
-        "{} → {}",
+        "Capturing {}, playing on {}",
         chosen.capture_name, chosen.output_name
     )));
 

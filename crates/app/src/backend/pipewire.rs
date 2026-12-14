@@ -580,8 +580,8 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
     });
 
     let route = match &output_target {
-        Some((_, description)) => format!("{SINK_DESCRIPTION} (virtual device) → {description}"),
-        None => format!("{SINK_DESCRIPTION} (virtual device) → default output"),
+        Some((_, description)) => format!("Virtual device \"{SINK_DESCRIPTION}\", playing on {description}"),
+        None => format!("Virtual device \"{SINK_DESCRIPTION}\", playing on the default output"),
     };
     shared.set_status(Status::Running(route));
 

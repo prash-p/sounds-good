@@ -1,7 +1,824 @@
 //! The window.
 
-use crate::config::Settings;
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-pub fn run(_settings: Settings) -> anyhow::Result<()> {
-    anyhow::bail!("the window is not built yet; use `sounds-good run`")
+use anyhow::anyhow;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use sounds_good_dsp::{Meters, Preset};
+
+use crate::backend::{self, DeviceInfo, DeviceList};
+use crate::config::{Route, Settings};
+use crate::engine::Engine;
+use crate::shared::{Shared, Status};
+
+/// How much loudness history the graph shows.
+const HISTORY: Duration = Duration::from_secs(30);
+/// How often the meters are sampled for the graph and the window repainted.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
+/// Settings are written this long after the last change.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// No audio blocks for this long means nothing is playing.
+const IDLE_AFTER: Duration = Duration::from_millis(400);
+/// Loudness range of the graph, LUFS.
+const GRAPH_MIN: f32 = -60.0;
+const GRAPH_MAX: f32 = 0.0;
+
+const INPUT_COLOR: Color32 = Color32::from_rgb(140, 140, 150);
+const OUTPUT_COLOR: Color32 = Color32::from_rgb(32, 160, 140);
+const BOOST_COLOR: Color32 = Color32::from_rgb(32, 160, 140);
+const CUT_COLOR: Color32 = Color32::from_rgb(214, 140, 40);
+const OK_COLOR: Color32 = Color32::from_rgb(46, 160, 90);
+const WARN_COLOR: Color32 = Color32::from_rgb(214, 160, 40);
+const ERROR_COLOR: Color32 = Color32::from_rgb(210, 70, 60);
+
+pub fn run(settings: Settings) -> anyhow::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Sounds Good")
+            .with_app_id("sounds-good")
+            .with_inner_size([440.0, 690.0])
+            .with_min_inner_size([360.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Sounds Good",
+        options,
+        Box::new(move |_cc| Ok(Box::new(App::new(settings)))),
+    )
+    .map_err(|e| anyhow!("could not open the window: {e}"))
+}
+
+/// One point of the loudness graph. `None` while nothing was playing.
+type Sample = Option<(f32, f32)>;
+
+/// Ring of the most recent loudness readings.
+struct History {
+    samples: VecDeque<Sample>,
+    capacity: usize,
+}
+
+impl History {
+    fn new() -> Self {
+        let capacity = (HISTORY.as_millis() / SAMPLE_INTERVAL.as_millis()) as usize;
+        Self {
+            samples: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn push(&mut self, sample: Sample) {
+        if self.samples.len() == self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+    }
+
+    /// Unbroken runs of readings as `(age in samples, value)` lists, for the
+    /// input or the output trace. The newest reading has age 0.
+    fn runs(&self, output: bool) -> Vec<Vec<(usize, f32)>> {
+        let mut runs = Vec::new();
+        let mut current = Vec::new();
+        let len = self.samples.len();
+        for (i, s) in self.samples.iter().enumerate() {
+            match s {
+                Some((input, out)) => current.push((len - 1 - i, if output { *out } else { *input })),
+                None => {
+                    if current.len() > 1 {
+                        runs.push(std::mem::take(&mut current));
+                    } else {
+                        current.clear();
+                    }
+                }
+            }
+        }
+        if current.len() > 1 {
+            runs.push(current);
+        }
+        runs
+    }
+}
+
+struct App {
+    settings: Settings,
+    shared: Arc<Shared>,
+    engine: Engine,
+
+    history: History,
+    last_sample: Instant,
+    last_blocks: u64,
+    last_block_change: Option<Instant>,
+
+    devices: Option<Result<DeviceList, String>>,
+    unsaved_since: Option<Instant>,
+    save_error: Option<String>,
+}
+
+impl App {
+    fn new(settings: Settings) -> Self {
+        let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
+        let mut engine = Engine::new(shared.clone());
+        if settings.autostart {
+            engine.start(settings.clone());
+        }
+        Self {
+            settings,
+            shared,
+            engine,
+            history: History::new(),
+            last_sample: Instant::now(),
+            last_blocks: 0,
+            last_block_change: None,
+            devices: None,
+            unsaved_since: None,
+            save_error: None,
+        }
+    }
+
+    fn params_changed(&mut self) {
+        self.settings.params = self.settings.params.sanitized();
+        self.shared.set_params(&self.settings.params);
+        self.unsaved_since = Some(Instant::now());
+    }
+
+    fn route_changed(&mut self) {
+        self.unsaved_since = Some(Instant::now());
+        if self.engine.is_running() {
+            self.engine.start(self.settings.clone());
+        }
+    }
+
+    fn save_now(&mut self) {
+        self.unsaved_since = None;
+        self.save_error = self.settings.save().err().map(|e| format!("{e:#}"));
+    }
+
+    fn audio_is_flowing(&self) -> bool {
+        self.last_block_change.is_some_and(|t| t.elapsed() < IDLE_AFTER)
+    }
+
+    /// Housekeeping done once per frame.
+    fn tick(&mut self) {
+        let blocks = self.shared.blocks.load(Relaxed);
+        if blocks != self.last_blocks {
+            self.last_blocks = blocks;
+            self.last_block_change = Some(Instant::now());
+        }
+        if self.last_sample.elapsed() >= SAMPLE_INTERVAL {
+            self.last_sample = Instant::now();
+            let m = self.shared.meters();
+            let sample = (self.audio_is_flowing() && m.input_lufs > GRAPH_MIN - 20.0)
+                .then_some((m.input_lufs, m.output_lufs));
+            self.history.push(sample);
+        }
+        if self.unsaved_since.is_some_and(|t| t.elapsed() >= SAVE_DELAY) {
+            self.save_now();
+        }
+    }
+
+    fn devices(&mut self) -> &Result<DeviceList, String> {
+        let route = self.settings.route;
+        self.devices
+            .get_or_insert_with(|| backend::list_devices(route).map_err(|e| format!("{e:#}")))
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Sounds Good").size(24.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut on = self.settings.params.enabled;
+                if toggle(ui, &mut on)
+                    .on_hover_text("Switch the processing on or off")
+                    .changed()
+                {
+                    self.settings.params.enabled = on;
+                    self.params_changed();
+                }
+                ui.label(if on { "On" } else { "Off" });
+            });
+        });
+
+        let status = self.shared.status();
+        let (color, text) = match &status {
+            Status::Running(route) if self.audio_is_flowing() => (OK_COLOR, route.clone()),
+            Status::Running(route) => (INPUT_COLOR, format!("{route} · nothing playing")),
+            Status::Starting => (WARN_COLOR, "Starting…".to_string()),
+            Status::Stopped => (INPUT_COLOR, "Stopped".to_string()),
+            Status::Error(message) => (ERROR_COLOR, format!("{message}. Trying again…")),
+        };
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            ui.painter().circle_filled(rect.center(), 4.5, color);
+            ui.label(text);
+        });
+        if matches!(status, Status::Running(_)) {
+            let rate = self.shared.sample_rate.load(Relaxed);
+            let delay_ms = self.shared.latency_us.load(Relaxed) as f32 / 1000.0;
+            let dropouts = self.shared.dropouts.load(Relaxed);
+            let mut facts = Vec::new();
+            if rate > 0 {
+                facts.push(format!("{:.1} kHz", rate as f32 / 1000.0));
+            }
+            if self.audio_is_flowing() {
+                facts.push(format!("adds {delay_ms:.1} ms delay"));
+            }
+            if dropouts > 0 {
+                facts.push(format!("{dropouts} dropouts"));
+            }
+            if !facts.is_empty() {
+                ui.weak(facts.join(" · "));
+            }
+        }
+    }
+
+    fn presets(&mut self, ui: &mut egui::Ui) {
+        let current = self.settings.params.matching_preset();
+        ui.columns(Preset::ALL.len(), |columns| {
+            for (column, preset) in columns.iter_mut().zip(Preset::ALL) {
+                let selected = current == Some(preset);
+                let text = RichText::new(preset.name()).size(15.0);
+                let button = egui::Button::new(text)
+                    .selected(selected)
+                    .min_size(Vec2::new(0.0, 34.0));
+                let response = column
+                    .vertical_centered_justified(|ui| ui.add(button))
+                    .inner
+                    .on_hover_text(preset.description());
+                if response.clicked() {
+                    self.settings.params.apply_preset(preset);
+                    self.params_changed();
+                }
+            }
+        });
+        ui.weak(match current {
+            Some(preset) => preset.description().to_string(),
+            None => "Custom settings".to_string(),
+        });
+    }
+
+    fn graph(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Loudness");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                legend(ui, OUTPUT_COLOR, "after");
+                legend(ui, INPUT_COLOR, "before");
+            });
+        });
+        let (response, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), 130.0), Sense::hover());
+        let rect = response.rect;
+        let visuals = ui.visuals();
+        painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
+
+        let y_of = |lufs: f32| {
+            let t = (lufs.clamp(GRAPH_MIN, GRAPH_MAX) - GRAPH_MIN) / (GRAPH_MAX - GRAPH_MIN);
+            rect.bottom() - t * rect.height()
+        };
+        let grid = Stroke::new(1.0, visuals.weak_text_color().gamma_multiply(0.25));
+        for level in [-50.0f32, -40.0, -30.0, -20.0, -10.0] {
+            painter.hline(rect.x_range(), y_of(level), grid);
+            painter.text(
+                Pos2::new(rect.left() + 4.0, y_of(level) - 1.0),
+                Align2::LEFT_BOTTOM,
+                format!("{level:.0}"),
+                FontId::proportional(10.0),
+                visuals.weak_text_color(),
+            );
+        }
+        // The level the leveler steers towards.
+        let target = self.settings.params.target_lufs;
+        painter.hline(
+            rect.x_range(),
+            y_of(target),
+            Stroke::new(1.0, OUTPUT_COLOR.gamma_multiply(0.5)),
+        );
+
+        let step = rect.width() / (self.history.capacity - 1) as f32;
+        let clip = painter.with_clip_rect(rect);
+        for (output, color, width) in [(false, INPUT_COLOR, 1.5), (true, OUTPUT_COLOR, 2.0)] {
+            for run in self.history.runs(output) {
+                let points: Vec<Pos2> = run
+                    .iter()
+                    .map(|&(age, lufs)| Pos2::new(rect.right() - age as f32 * step, y_of(lufs)))
+                    .collect();
+                clip.line(points, Stroke::new(width, color));
+            }
+        }
+        painter.text(
+            Pos2::new(rect.right() - 4.0, rect.top() + 3.0),
+            Align2::RIGHT_TOP,
+            "LUFS · last 30 s",
+            FontId::proportional(10.0),
+            visuals.weak_text_color(),
+        );
+    }
+
+    fn gain_meters(&self, ui: &mut egui::Ui) {
+        let m = if self.audio_is_flowing() {
+            self.shared.meters()
+        } else {
+            Meters::default()
+        };
+        let width = (ui.available_width() - 190.0).max(80.0);
+        egui::Grid::new("gain-meters")
+            .num_columns(3)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Leveler")
+                    .on_hover_text("Slow volume riding: lifts quiet scenes, lowers loud ones");
+                centered_bar(ui, width, m.leveler_gain_db, 24.0);
+                ui.monospace(format!("{:+5.1} dB", m.leveler_gain_db));
+                ui.end_row();
+
+                ui.label("Compressor").on_hover_text("Catches sudden loud moments");
+                reduction_bar(ui, width, m.compressor_gain_db, 18.0);
+                ui.monospace(format!("{:5.1} dB", m.compressor_gain_db));
+                ui.end_row();
+
+                ui.label("Limiter").on_hover_text("Stops peaks at the ceiling");
+                reduction_bar(ui, width, m.limiter_gain_db, 18.0);
+                ui.monospace(format!("{:5.1} dB", m.limiter_gain_db));
+                ui.end_row();
+            });
+    }
+
+    fn main_controls(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(120.0);
+        egui::Grid::new("main-controls")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Volume");
+                let mut volume = self.settings.volume_db;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut volume, -40.0..=0.0)
+                            .suffix(" dB")
+                            .fixed_decimals(0),
+                    )
+                    .changed()
+                {
+                    self.settings.volume_db = volume;
+                    self.shared.set_volume_db(volume);
+                    self.unsaved_since = Some(Instant::now());
+                }
+                ui.end_row();
+
+                ui.label("Loudness").on_hover_text(
+                    "The level everything is brought towards. Raise it if things are too quiet overall",
+                );
+                let mut target = self.settings.params.target_lufs;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut target, -32.0..=-10.0)
+                            .suffix(" LUFS")
+                            .fixed_decimals(0),
+                    )
+                    .changed()
+                {
+                    self.settings.params.target_lufs = target;
+                    self.params_changed();
+                }
+                ui.end_row();
+            });
+    }
+
+    fn advanced(&mut self, ui: &mut egui::Ui) {
+        struct Row<'a> {
+            label: &'a str,
+            hint: &'a str,
+            range: std::ops::RangeInclusive<f32>,
+            suffix: &'a str,
+            decimals: usize,
+            log: bool,
+        }
+        fn row(ui: &mut egui::Ui, value: &mut f32, r: Row<'_>) -> bool {
+            ui.label(r.label).on_hover_text(r.hint);
+            let changed = ui
+                .add(
+                    egui::Slider::new(value, r.range)
+                        .suffix(r.suffix)
+                        .fixed_decimals(r.decimals)
+                        .logarithmic(r.log),
+                )
+                .changed();
+            ui.end_row();
+            changed
+        }
+
+        let mut p = self.settings.params;
+        let mut changed = false;
+        ui.spacing_mut().slider_width = (ui.available_width() - 250.0).max(100.0);
+        egui::Grid::new("advanced")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                let mut amount = p.leveler_amount * 100.0;
+                changed |= row(ui, &mut amount, Row {
+                    label: "Leveling",
+                    hint: "How much of the difference between quiet and loud is removed",
+                    range: 0.0..=100.0,
+                    suffix: " %",
+                    decimals: 0,
+                    log: false,
+                });
+                p.leveler_amount = amount / 100.0;
+                changed |= row(ui, &mut p.max_boost_db, Row {
+                    label: "Most boost",
+                    hint: "Limit on how far quiet scenes are turned up",
+                    range: 0.0..=36.0,
+                    suffix: " dB",
+                    decimals: 0,
+                    log: false,
+                });
+                changed |= row(ui, &mut p.max_cut_db, Row {
+                    label: "Most cut",
+                    hint: "Limit on how far loud scenes are turned down",
+                    range: 0.0..=36.0,
+                    suffix: " dB",
+                    decimals: 0,
+                    log: false,
+                });
+                changed |= row(ui, &mut p.leveler_attack_s, Row {
+                    label: "Turn down in",
+                    hint: "How quickly a loud scene is turned down",
+                    range: 0.05..=2.0,
+                    suffix: " s",
+                    decimals: 2,
+                    log: true,
+                });
+                changed |= row(ui, &mut p.leveler_release_s, Row {
+                    label: "Turn up in",
+                    hint: "How quickly a quiet scene is turned up",
+                    range: 0.2..=10.0,
+                    suffix: " s",
+                    decimals: 1,
+                    log: true,
+                });
+                changed |= row(ui, &mut p.leveler_hold_s, Row {
+                    label: "Wait before turning up",
+                    hint: "Bridges the gaps between words",
+                    range: 0.0..=2.0,
+                    suffix: " s",
+                    decimals: 2,
+                    log: false,
+                });
+                changed |= row(ui, &mut p.gate_lufs, Row {
+                    label: "Ignore below",
+                    hint: "Quieter than this counts as silence and is not turned up",
+                    range: -80.0..=-35.0,
+                    suffix: " LUFS",
+                    decimals: 0,
+                    log: false,
+                });
+                changed |= row(ui, &mut p.comp_threshold_db, Row {
+                    label: "Compressor starts",
+                    hint: "How far above the loudness setting the compressor starts working",
+                    range: 0.0..=18.0,
+                    suffix: " dB",
+                    decimals: 0,
+                    log: false,
+                });
+                changed |= row(ui, &mut p.comp_ratio, Row {
+                    label: "Compressor ratio",
+                    hint: "1 switches the compressor off",
+                    range: 1.0..=10.0,
+                    suffix: " : 1",
+                    decimals: 1,
+                    log: false,
+                });
+                changed |= row(ui, &mut p.ceiling_db, Row {
+                    label: "Peak ceiling",
+                    hint: "Peaks never go above this",
+                    range: -12.0..=0.0,
+                    suffix: " dBFS",
+                    decimals: 1,
+                    log: false,
+                });
+                changed |= row(ui, &mut p.lookahead_ms, Row {
+                    label: "Look-ahead",
+                    hint: "Lets the limiter act smoothly. This is the delay the processing adds",
+                    range: 0.0..=sounds_good_dsp::MAX_LOOKAHEAD_MS,
+                    suffix: " ms",
+                    decimals: 1,
+                    log: false,
+                });
+            });
+        if changed {
+            self.settings.params = p;
+            self.params_changed();
+        }
+    }
+
+    fn routing(&mut self, ui: &mut egui::Ui) {
+        let mut start = false;
+        let before = self.settings.clone();
+
+        egui::Grid::new("routing")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Method");
+                let mut routes = vec![Route::Auto];
+                routes.extend(backend::available_routes());
+                let label = |route: Route| match route {
+                    Route::Auto => format!("Automatic ({})", backend::resolve(Route::Auto).label()),
+                    other => other.label().to_string(),
+                };
+                egui::ComboBox::from_id_salt("route")
+                    .selected_text(label(self.settings.route))
+                    .width(230.0)
+                    .show_ui(ui, |ui| {
+                        for route in routes {
+                            ui.selectable_value(&mut self.settings.route, route, label(route));
+                        }
+                    });
+                ui.end_row();
+
+                let concrete = backend::resolve(self.settings.route);
+                let (outputs, captures, error) = match self.devices() {
+                    Ok(list) => (list.outputs.clone(), list.captures.clone(), None),
+                    Err(e) => (Vec::new(), Vec::new(), Some(e.clone())),
+                };
+
+                if concrete == Route::Devices {
+                    ui.label("Capture from");
+                    device_picker(ui, "capture", &mut self.settings.capture_device, &captures);
+                    ui.end_row();
+                }
+                ui.label("Play on");
+                device_picker(ui, "output", &mut self.settings.output_device, &outputs);
+                ui.end_row();
+
+                if let Some(error) = error {
+                    ui.label("");
+                    ui.colored_label(ERROR_COLOR, error);
+                    ui.end_row();
+                }
+
+                if concrete == Route::PipeWire {
+                    ui.label("");
+                    ui.checkbox(
+                        &mut self.settings.make_default,
+                        "Make it the default output while running",
+                    );
+                    ui.end_row();
+                }
+                if concrete == Route::Devices {
+                    ui.label("Safety buffer").on_hover_text(
+                        "Extra buffering between the two devices. Raise it if you hear dropouts, \
+                         lower it for less delay",
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.safety_ms, 0.0..=40.0)
+                            .suffix(" ms")
+                            .fixed_decimals(0),
+                    );
+                    ui.end_row();
+                }
+
+                ui.label("");
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh devices").clicked() {
+                        self.devices = None;
+                    }
+                    if self.engine.is_running() {
+                        if ui.button("Stop").clicked() {
+                            self.engine.stop();
+                        }
+                    } else if ui.button("Start").clicked() {
+                        start = true;
+                    }
+                });
+                ui.end_row();
+
+                ui.label("");
+                if ui
+                    .checkbox(&mut self.settings.autostart, "Start when the app opens")
+                    .changed()
+                {
+                    self.unsaved_since = Some(Instant::now());
+                }
+                ui.end_row();
+            });
+
+        if backend::resolve(self.settings.route) == Route::Devices {
+            ui.add_space(4.0);
+            ui.weak(
+                "Send your system's sound to a virtual or unused output device, pick that under \
+                 \"Capture from\", and pick your speakers or headphones under \"Play on\".",
+            );
+        }
+
+        if self.settings.route != before.route {
+            // Device ids belong to a route.
+            self.devices = None;
+            self.settings.capture_device = None;
+            self.settings.output_device = None;
+        }
+        let routing_changed = self.settings.route != before.route
+            || self.settings.capture_device != before.capture_device
+            || self.settings.output_device != before.output_device
+            || self.settings.make_default != before.make_default
+            || self.settings.safety_ms != before.safety_ms;
+        if routing_changed {
+            self.route_changed();
+        }
+        if start {
+            self.engine.start(self.settings.clone());
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.tick();
+        ui.ctx().request_repaint_after(SAMPLE_INTERVAL);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.header(ui);
+                    ui.add_space(10.0);
+                    self.presets(ui);
+                    ui.add_space(12.0);
+                    self.graph(ui);
+                    ui.add_space(10.0);
+                    self.gain_meters(ui);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    self.main_controls(ui);
+                    ui.add_space(8.0);
+                    egui::CollapsingHeader::new("Fine tuning").show(ui, |ui| self.advanced(ui));
+                    egui::CollapsingHeader::new("Devices and routing").show(ui, |ui| self.routing(ui));
+                    if let Some(error) = &self.save_error {
+                        ui.add_space(6.0);
+                        ui.colored_label(ERROR_COLOR, format!("Could not save settings: {error}"));
+                    }
+                });
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_now();
+        self.engine.stop();
+    }
+}
+
+fn legend(ui: &mut egui::Ui, color: Color32, text: &str) {
+    ui.weak(text);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 10.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(2.0, color));
+}
+
+/// Drop-down with an "Automatic" entry followed by the devices.
+fn device_picker(ui: &mut egui::Ui, id: &str, selection: &mut Option<String>, devices: &[DeviceInfo]) {
+    let name_of = |d: &DeviceInfo| {
+        if d.is_default {
+            format!("{} (system default)", d.name)
+        } else {
+            d.name.clone()
+        }
+    };
+    let selected = match selection {
+        None => "Automatic".to_string(),
+        Some(id) => devices
+            .iter()
+            .find(|d| &d.id == id)
+            .map(name_of)
+            .unwrap_or_else(|| "Not connected".to_string()),
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(230.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selection, None, "Automatic");
+            for device in devices {
+                ui.selectable_value(selection, Some(device.id.clone()), name_of(device));
+            }
+        });
+}
+
+/// An on/off switch.
+fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let size = Vec2::new(46.0, 24.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, "Processing"));
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let radius = rect.height() / 2.0;
+        let off = ui.visuals().widgets.inactive.bg_fill;
+        let mix = |a: u8, b: u8| egui::lerp(a as f32..=b as f32, how_on) as u8;
+        let fill = Color32::from_rgb(
+            mix(off.r(), OK_COLOR.r()),
+            mix(off.g(), OK_COLOR.g()),
+            mix(off.b(), OK_COLOR.b()),
+        );
+        ui.painter().rect_filled(rect, radius, fill);
+        if response.has_focus() || response.hovered() {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, ui.visuals().strong_text_color()),
+                StrokeKind::Inside,
+            );
+        }
+        let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        ui.painter()
+            .circle_filled(Pos2::new(x, rect.center().y), radius - 3.0, Color32::WHITE);
+    }
+    response
+}
+
+fn bar_background(ui: &mut egui::Ui, width: f32) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 12.0), Sense::hover());
+    ui.painter().rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    rect
+}
+
+/// Bar that grows left (cut) or right (boost) from the middle.
+fn centered_bar(ui: &mut egui::Ui, width: f32, value_db: f32, range_db: f32) {
+    let rect = bar_background(ui, width);
+    let centre = rect.center().x;
+    let t = (value_db / range_db).clamp(-1.0, 1.0);
+    let x = centre + t * rect.width() / 2.0;
+    let (left, right, color) = if t >= 0.0 {
+        (centre, x, BOOST_COLOR)
+    } else {
+        (x, centre, CUT_COLOR)
+    };
+    ui.painter().rect_filled(
+        Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom())),
+        2.0,
+        color,
+    );
+    ui.painter().vline(
+        centre,
+        rect.y_range(),
+        Stroke::new(1.0, ui.visuals().weak_text_color()),
+    );
+}
+
+/// Bar that grows from the right as gain is taken away.
+fn reduction_bar(ui: &mut egui::Ui, width: f32, value_db: f32, range_db: f32) {
+    let rect = bar_background(ui, width);
+    let t = (-value_db / range_db).clamp(0.0, 1.0);
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.right() - t * rect.width(), rect.top()),
+            rect.right_bottom(),
+        ),
+        2.0,
+        CUT_COLOR,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_keeps_the_latest_readings() {
+        let mut h = History::new();
+        for i in 0..h.capacity + 10 {
+            h.push(Some((i as f32, -(i as f32))));
+        }
+        assert_eq!(h.samples.len(), h.capacity);
+        let runs = h.runs(false);
+        assert_eq!(runs.len(), 1);
+        // Newest reading is at age 0.
+        assert_eq!(*runs[0].last().unwrap(), (0, (h.capacity + 9) as f32));
+        assert_eq!(runs[0][0].0, h.capacity - 1);
+        assert_eq!(h.runs(true)[0].last().unwrap().1, -((h.capacity + 9) as f32));
+    }
+
+    #[test]
+    fn history_breaks_the_line_where_nothing_played() {
+        let mut h = History::new();
+        for s in [
+            Some((-30.0, -20.0)),
+            Some((-31.0, -20.0)),
+            None,
+            None,
+            Some((-10.0, -20.0)),
+            None,
+            Some((-12.0, -19.0)),
+            Some((-13.0, -19.0)),
+        ] {
+            h.push(s);
+        }
+        let runs = h.runs(false);
+        // The lone reading between two gaps cannot form a line and is dropped.
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], vec![(7, -30.0), (6, -31.0)]);
+        assert_eq!(runs[1], vec![(1, -12.0), (0, -13.0)]);
+    }
 }
