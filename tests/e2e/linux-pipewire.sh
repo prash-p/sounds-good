@@ -62,9 +62,12 @@ wait_for "pipewire" test -S "$XDG_RUNTIME_DIR/pipewire-0"
 start wireplumber wireplumber
 start pipewire-pulse pipewire-pulse
 wait_for "pipewire-pulse" pactl info
-pactl load-module module-null-sink sink_name=fake_speakers rate=48000 channels=2 > /dev/null
-pactl set-default-sink fake_speakers
-wait_for "the fake speakers" sh -c 'pactl get-default-sink | grep -qx fake_speakers'
+# The server answers before it can do everything ("Failure: Not supported"
+# for a moment after start), so both steps are tried until they work.
+wait_for "the fake speakers to be created" \
+    pactl load-module module-null-sink sink_name=fake_speakers rate=48000 channels=2
+wait_for "the fake speakers to become the default" \
+    sh -c 'pactl set-default-sink fake_speakers && pactl get-default-sink | grep -qx fake_speakers'
 
 start app env RUST_LOG=info "$BIN" run --quiet
 APP=${PIDS[-1]}

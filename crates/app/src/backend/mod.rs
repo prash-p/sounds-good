@@ -11,9 +11,10 @@
 //!
 //! What each costs in delay was measured; see the README. In short:
 //! `PipeWire` adds the 1.5 ms look-ahead and nothing else, `Devices` about
-//! 26-30 ms on Linux and macOS, and the macOS tap, although nothing of ours
-//! buffers in it, 60-100 ms, because Core Audio hands a tap's sound over
-//! late.
+//! 26-30 ms on Linux and macOS and well over 100 ms through a virtual cable
+//! on Windows (most of it the cable's), and the macOS tap, although nothing
+//! of ours buffers in it, 60-100 ms, because Core Audio hands a tap's sound
+//! over late.
 
 use std::sync::Arc;
 

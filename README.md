@@ -4,8 +4,9 @@ Evens out the volume of whatever your computer is playing. Quiet dialogue comes 
 scenes and soundtracks come down, and nothing ever jumps out at you, so you can stop riding the
 volume control during a film.
 
-It works on the sound of the whole system (browser, video player, games, anything) and adds
-1.5 ms of delay, far below anything that can be seen as a lip-sync error.
+It works on the sound of the whole system (browser, video player, games, anything). The
+processing itself delays the sound by 1.5 ms. On Linux that is all there is; on macOS and Windows
+the operating system adds a good deal more on the way through, see [Delay](#delay).
 
 <img src="docs/screenshot.png" width="330" alt="The Sounds Good window: an on/off switch, three presets, a graph of loudness before and after, and gain meters">
 
@@ -35,27 +36,53 @@ the same.
 
 ## Delay
 
-| System  | How audio is routed                              | Added delay                                   |
-|---------|--------------------------------------------------|-----------------------------------------------|
-| Linux   | A virtual output device inside PipeWire          | **1.5 ms**, measured to the sample            |
-| macOS   | A tap on the output device (macOS 14.2 or later) | 1.5 ms plus what Core Audio adds; see [status](#what-has-been-tested) |
-| Windows | Capture from a virtual cable, play on the speakers | roughly 30 ms (expected, not yet measured)   |
+How much later the sound arrives with Sounds Good in the path than without it. All figures were
+measured, by playing clicks and recording what reaches the output device:
+
+| System  | How audio is routed                                     | Added delay            |
+|---------|---------------------------------------------------------|------------------------|
+| Linux   | A virtual output device inside PipeWire                 | **1.5 ms**, exact to the sample |
+| macOS   | A tap on the output device (nothing to install)         | **75–100 ms**          |
+| macOS   | Through the BlackHole loopback driver                   | **26 ms**              |
+| Windows | Through the VB-CABLE virtual cable                      | **110–135 ms**         |
+| Linux   | Between two devices (only needed without PipeWire)      | 28–30 ms               |
 
 The 1.5 ms is the limiter's look-ahead, the one delay that is needed for the result to be clean.
-On Linux and macOS, capture and playback happen in the same audio cycle, so there is no buffer
-between them at all.
+Everything above that is time the sound spends in the operating system on its way to the program
+and back:
 
-On Windows the sound has to cross from one device to another, which costs two device periods and a
-small safety buffer. For scale: viewers start to notice sound that is *late* at around 125 ms
-(ITU-R BT.1359), and 30 ms is the delay you get from sitting 10 m from a loudspeaker.
+- **Linux.** Capture and playback run in the same PipeWire cycle. Nothing is added.
+- **macOS, tap.** Core Audio hands a tap's sound over late and plays the result late (it reports
+  1024 frames of safety margin each way). The figure changes from start to start and with the
+  player, most often landing near 89 ms; neither a smaller buffer of ours nor a different kind of
+  tap moves it much.
+- **macOS, BlackHole.** The sound crosses from one device to another, which costs a few short
+  buffers. This is the faster way on a Mac, at the price of installing a driver.
+- **Windows.** Of the 110–135 ms, a little over 100 ms are spent in the virtual cable and in
+  Windows' own buffers before and after the program (measured with nothing in between: about
+  60 ms inside the cable, 35 ms of output buffer, 10 ms of input buffer). The program's share is
+  about 22 ms.
+
+For scale: viewers start to notice sound that is *late* at around 125 ms and sound that is *early*
+at around 45 ms (ITU-R BT.1359), and 30 ms is the delay of sitting 10 m from a loudspeaker. So
+Linux and the BlackHole route are far on the safe side, the macOS tap is under the threshold but
+not by a wide margin, and **Windows is at the threshold: lip-sync can be visibly off there.** A
+video player with an audio-delay setting can cancel it exactly (VLC: *Tools › Track
+Synchronization*, mpv: `--audio-delay=-0.12`, IINA: *Audio › Audio Delay*); a browser cannot.
+
+The macOS and Windows figures come from the virtual machines the tests run on (see
+[What has been tested](#what-has-been-tested)), not from a physical Mac or PC. The parts that
+dominate them are in the operating system and the drivers, so real machines should be close, but
+that has not been measured. `tests/e2e/` has the scripts to repeat the measurement on your own.
 
 Processing is cheap: a 24-second stereo test file is processed about 480 times faster than real
 time on one core of an ordinary machine, which is 0.2 % of one core while playing.
 
 ## Getting it
 
-Every push is built for all three systems; the builds are attached to the runs on the repository's
-*Actions* tab (`sounds-good-linux-x86_64`, `sounds-good-windows-x86_64`, `sounds-good-macos-arm64`).
+CI builds the program for all three systems; the builds are attached to the runs on the
+repository's *Actions* tab (`sounds-good-linux-x86_64`, `sounds-good-windows-x86_64` and, on the
+runs that include the macOS job, `sounds-good-macos-arm64`).
 
 To build it yourself you need [Rust](https://rustup.rs) 1.85 or later:
 
@@ -81,13 +108,27 @@ working as usual: they control the "Sounds Good" device, and the leveler is not 
 
 ### macOS (14.2 or later)
 
-Start it, and allow it when macOS asks whether Sounds Good may record system audio. If you said no
-or were never asked: *System Settings › Privacy & Security › Screen & System Audio Recording ›
-System Audio Recording Only*. If you start the bare `sounds-good` program from a terminal, it is
-the terminal application that needs this permission.
+There are two ways. The first needs nothing installed; the second has a third of the delay.
 
-Nothing is installed and your output device stays what it was. While it runs, macOS may show its
-indicator that system audio is being captured; nothing is recorded or leaves the program.
+**Without installing anything.** Start it, and allow it when macOS asks whether Sounds Good may
+record system audio. If you said no or were never asked: *System Settings › Privacy & Security ›
+Screen & System Audio Recording › System Audio Recording Only*. If you start the bare
+`sounds-good` program from a terminal, it is the terminal application that needs this permission.
+Your output device stays what it was. While it runs, macOS may show its indicator that system
+audio is being captured; nothing is recorded or leaves the program.
+
+**With less delay, through BlackHole.**
+
+1. Install [BlackHole 2ch](https://existential.audio/blackhole/) (free; `brew install --cask
+   blackhole-2ch`).
+2. In *System Settings › Sound*, make **BlackHole 2ch** the output.
+3. Start Sounds Good and allow the microphone permission it asks for (to macOS, listening to
+   BlackHole is listening to a microphone). It sees that the system plays into a loopback device,
+   captures that and plays on your first real output device; pick another under *Devices and
+   routing* if that is the wrong one.
+
+The volume keys now act on BlackHole rather than on your speakers, so use the *Volume* slider in
+the window. To go back, make your speakers the output again.
 
 A copy of the app downloaded from the Actions tab is not signed with an Apple developer
 certificate, so the first time it has to be opened with right-click › *Open*.
@@ -95,19 +136,23 @@ certificate, so the first time it has to be opened with right-click › *Open*.
 ### Windows
 
 Windows has no way for a program to step into the path between applications and the speakers
-without installing an audio driver, so one small extra piece is needed: a virtual audio cable.
+without installing an audio driver, so one extra piece is needed: a virtual audio cable. Be aware
+of [what that costs in delay](#delay) before you set it up.
 
 1. Install [VB-CABLE](https://vb-audio.com/Cable/) (free) and restart.
-2. In Windows sound settings, make **CABLE Input** the default output device.
-3. Start Sounds Good. It finds the cable by itself and plays the processed sound on your first
-   real output device. If that is the wrong one (a monitor without speakers, for instance), pick
-   the right one under *Devices and routing*.
+2. In Windows sound settings, make the cable's playback end the default output device. It is
+   called **CABLE Input**.
+3. Start Sounds Good. It listens at the cable's other end (**CABLE Output**) and plays the
+   processed sound on your first real output device. If that is the wrong one (a monitor without
+   speakers, for instance), pick the right one under *Devices and routing*.
 
 The Windows volume keys now act on the cable rather than on your speakers, so use the *Volume*
 slider in the window or the volume control of the speakers themselves.
 
-Instead of a cable you can use any output device you are not listening to: make it the default and
-select it under *Devices and routing › Capture from*.
+Instead of a cable you can try any output device you are not listening to: make it the default
+and select it under *Devices and routing › Capture from*, where it appears with "(what it plays)".
+This way of capturing gave silence on the one machine it was tried on (with the cable's playback
+end), so treat it as an experiment.
 
 ## Using it
 
@@ -117,7 +162,8 @@ There is also a command line:
 
 ```text
 sounds-good run [--preset gentle|movie|night] [--route auto|pipewire|tap|devices]
-                [--capture ID] [--output ID] [--quiet]
+                [--capture ID] [--output ID] [--volume DB] [--buffer-frames N]
+                [--bypass] [--duration SECONDS] [--quiet]
                                process system audio without a window, until Ctrl-C
 sounds-good devices            list the routes and devices on this system
 sounds-good process IN.wav OUT.wav [--preset NAME]
@@ -125,19 +171,47 @@ sounds-good process IN.wav OUT.wav [--preset NAME]
 sounds-good config-path        print where the settings file is
 ```
 
-`RUST_LOG=info` (or `debug`) makes it say more about what it is doing.
+`--bypass` passes the sound through unprocessed, which is what the delay measurements use.
+`--buffer-frames` sets the size of the audio cycle on the routes where the program has a say (the
+macOS tap, default 256; between two devices, default 256 at 48 kHz); smaller is a little faster
+and more likely to crackle. `RUST_LOG=info` (or `debug`) makes it say more about what it is doing.
+
+The status line of the window and of `run` shows the added delay. On Linux with PipeWire that
+figure is exact. On the other routes it reads "at least": it is the part the program can see, and
+the operating system adds to it as described under [Delay](#delay).
 
 ## What has been tested
 
-It is worth being exact about this, because audio routing is different on every system and only
-one of the three could be run where this was developed.
+It is worth being exact about this, because audio routing is different on every system. No
+physical Mac or Windows PC was available while this was written; what is reported for those two
+comes from GitHub's hosted test machines, which are virtual machines with virtual audio devices.
+Nobody has yet *listened* to it on macOS or Windows.
 
-**Linux: tested end to end.** `tests/e2e/linux-pipewire.sh` starts a private PipeWire session and
-checks that the device appears and becomes the default, that sound arrives exactly 72 samples
-(1.5 ms) later than without the program, that quiet sound is raised and loud sound is lowered with
-the peak at the ceiling, and that the previous default is restored on exit. It runs in CI on every
-push. System volume and mute, switching output devices, restarting the PipeWire daemon while
-running, and the two-device route were tested by hand.
+**Linux: tested end to end, on every push.** `tests/e2e/linux-pipewire.sh` starts a private
+PipeWire session and checks that the device appears and becomes the default, that sound arrives
+exactly 72 samples (1.5 ms) later than without the program, that quiet sound is raised and loud
+sound is lowered with the peak at the ceiling, and that the previous default is restored on exit.
+System volume and mute, switching output devices, restarting the PipeWire daemon while running,
+and the two-device route were tested by hand.
+
+**macOS: tested end to end on a hosted Mac (macOS 15, Apple silicon).**
+`tests/e2e/macos-tap.sh` installs BlackHole as a stand-in for loudspeakers that can be recorded,
+plays a loud tone with another program and records what reaches the device. It checks that the
+tone arrives at its own level before Sounds Good starts, 14 dB lower while it runs (which shows
+that the original was muted, that the tap delivered it and that the processed sound was played
+instead), and at its own level again after it quits; then it measures the added delay with clicks,
+for the tap and for the BlackHole route. The permission dialog cannot be clicked on such a
+machine, so the test grants the permission behind the system's back; the dialog itself, real
+loudspeakers, Bluetooth and AirPlay devices, and sleep and wake are untested.
+
+**Windows: tested end to end on a hosted Windows Server machine with VB-CABLE.**
+`tests/e2e/windows-cable.sh` plays clicks into the cable and has Sounds Good pass them from the
+cable's recording end back to its playback end 12 dB quieter, so that each click goes round and
+round. That every round is exactly 12 dB below the last shows that the sound passes through at
+the right level and without gaps; the spacing of the rounds is the delay. It also checks that the
+program finds the cable's recording end by itself and stops cleanly. Playing on real loudspeakers
+and the window have not been tried on Windows, and the hosted machine has no devices other than
+the cable.
 
 **All systems: the signal processing and the plumbing around it.** About a hundred unit tests
 cover the loudness measurement against the standard's reference values, the limiter's guarantee
@@ -146,20 +220,30 @@ compensation between two devices (simulated for two minutes with clocks 300 ppm 
 dropouts, no discontinuities), and the handling of Core Audio buffer lists. They run in CI on
 Linux, Windows and macOS.
 
-**Windows and macOS: built and unit-tested in CI, not listened to.** The Windows route uses the
-same two-device code that was tested on Linux, on top of [cpal](https://github.com/RustAudio/cpal)'s
-WASAPI backend. The macOS route is written against Apple's documented process-tap API and follows
-the construction used by other pass-through tools
+The macOS route follows the construction used by other pass-through tools
 ([FineTune](https://github.com/ronitsingh10/FineTune),
-[AudioCap](https://github.com/insidegui/AudioCap)), but no one has heard it run yet. If something
-is off on either system, `sounds-good run` with `RUST_LOG=debug` shows where it stops.
+[AudioCap](https://github.com/insidegui/AudioCap)). If something is off on either system,
+`sounds-good run` with `RUST_LOG=debug` shows where it stops.
+
+### What would make Windows and macOS as fast as Linux
+
+On Linux the program sits *inside* the audio system's own processing cycle. The equivalent on
+Windows is an audio processing object (an "APO", the mechanism behind
+[Equalizer APO](https://sourceforge.net/projects/equalizerapo/)), and on macOS an audio driver
+of one's own in place of the tap. Either would bring the delay down to the 1.5 ms of the
+look-ahead. Both are system components that have to be installed with administrator rights and,
+to be done properly, signed; neither is part of this version.
 
 ## If something is wrong
 
 - **No sound at all (macOS).** The permission is missing; see above. Quitting the program brings
   the normal sound back.
-- **Sound is unprocessed (Windows).** Windows is not playing to the cable. Check that *CABLE Input*
-  is the default output.
+- **Lips and sound do not match.** See [Delay](#delay): use the BlackHole route on a Mac, and the
+  player's audio-delay setting where there is one.
+- **No sound, "nothing playing" (Windows).** Windows is not playing to the cable: check that
+  *CABLE Input* is the default output. Or the program may not listen to the cable: *Settings ›
+  Privacy & security › Microphone › Let desktop apps access your microphone* must be on, because
+  to Windows the cable's recording end is a microphone.
 - **Echo or doubled sound (Windows).** "Listen to this device" is switched on for the cable in the
   Windows recording settings. Switch it off; Sounds Good does that job.
 - **Crackling on the two-device route.** Raise *Safety buffer* under *Devices and routing* a
@@ -180,9 +264,18 @@ crates/app   routing, settings, command line and window
 
 ```sh
 cargo test                        # unit tests
-tests/e2e/linux-pipewire.sh       # Linux end-to-end test (needs pipewire, wireplumber, pipewire-pulse)
 cargo clippy --all-targets
+tests/e2e/linux-pipewire.sh       # Linux end-to-end test (needs pipewire, wireplumber, pipewire-pulse)
+tests/e2e/macos-tap.sh            # macOS; changes system settings, for throw-away machines only
+tests/e2e/windows-cable.sh        # Windows with VB-CABLE as the default output, in Git Bash
+tests/e2e/loop-delay.sh           # the delay of the two-device route, on any system
 ```
+
+CI (`.github/workflows/ci.yml`) runs all of this. A minute on a hosted Mac is billed as ten and
+one on Windows as two, which adds up quickly on a private repository, so the macOS job only runs
+when something it alone can check has changed (the tap, the bundle, its test) or when started by
+hand, and `[skip macos]` in a commit message leaves it out. The Linux job lints the Windows and
+macOS builds on every push.
 
 ## Licence
 
