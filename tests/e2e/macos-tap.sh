@@ -179,8 +179,11 @@ measure() { # measure LABEL PLAYER-COMMAND OUR-CYCLE
 }
 measure "afplay"                         "afplay $WORK/clicks.wav"     256
 DEFAULT_DELAY=$LAST_DELAY
-# The delay differs from start to start, so the same again.
+# The delay differs from start to start, so the same again. The hosted
+# machines also glitch now and then (the clicks move even without Sounds
+# Good, reported as "unstable"); the verdict takes the first clean one.
 measure "afplay"                         "afplay $WORK/clicks.wav"     256
+case "$DEFAULT_DELAY" in ''|*[!0-9]*) DEFAULT_DELAY=$LAST_DELAY ;; esac
 measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  256
 measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  64
 
