@@ -280,7 +280,11 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
             );
         }
     }
-    eprintln!("\nstopping");
+    eprintln!(
+        "\nstopping (reported delay {:.1} ms, dropouts {})",
+        shared.latency_us.load(Relaxed) as f32 / 1000.0,
+        shared.dropouts.load(Relaxed)
+    );
     engine.stop();
     Ok(())
 }

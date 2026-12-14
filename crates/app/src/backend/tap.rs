@@ -57,8 +57,9 @@ use objc2_core_audio_types::{
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSProcessInfo, NSString, NSUUID};
 
-use super::buffers::{RawBuffer, Renderer};
+use super::buffers::{Cycle, Drain, Feeder, RawBuffer, Renderer};
 use super::{DeviceInfo, DeviceList};
+use crate::bridge::{bridge, BridgeConfig};
 use crate::config::Settings;
 use crate::engine::{NeedsUser, Stop};
 use crate::shared::{AudioLink, Shared, Status};
@@ -392,31 +393,72 @@ fn dictionary(entries: &[(&CStr, &AnyObject)]) -> Retained<NSDictionary<NSString
     NSDictionary::from_slices(&keys, &values)
 }
 
+/// An IO callback installed on a device.
+struct Proc {
+    device: AudioObjectID,
+    id: AudioDeviceIOProcID,
+    started: bool,
+}
+
 /// Everything set up in the audio system, torn down in reverse on drop.
 struct Session {
     tap: AudioObjectID,
     aggregate: AudioObjectID,
-    io_proc: AudioDeviceIOProcID,
-    started: bool,
-    renderer: *mut Renderer,
+    procs: Vec<Proc>,
+    /// What the callbacks work on. Freed only after they are gone.
+    clients: Vec<Box<dyn std::any::Any>>,
+}
+
+impl Session {
+    /// Installs `client` as the IO callback of `device`.
+    fn attach<T: Cycle + 'static>(&mut self, device: AudioObjectID, client: T) -> anyhow::Result<AudioDeviceIOProcID> {
+        let mut client = Box::new(client);
+        let pointer: *mut T = &mut *client;
+        // The box is kept (and so the pointer stays valid) until `drop` has
+        // removed the callback.
+        self.clients.push(client);
+        let mut id: AudioDeviceIOProcID = None;
+        // SAFETY: valid device, callback and out-pointer; see above for the
+        // lifetime of the client data.
+        let status =
+            unsafe { AudioDeviceCreateIOProcID(device, Some(io_proc::<T>), pointer.cast(), NonNull::from(&mut id)) };
+        check(status, "attaching to the audio device")?;
+        self.procs.push(Proc {
+            device,
+            id,
+            started: false,
+        });
+        Ok(id)
+    }
+
+    /// Starts every installed callback, the last installed first.
+    fn start(&mut self) -> Result<(), OSStatus> {
+        for proc in self.procs.iter_mut().rev() {
+            // SAFETY: valid device and callback.
+            let status = unsafe { AudioDeviceStart(proc.device, proc.id) };
+            if status != 0 {
+                return Err(status);
+            }
+            proc.started = true;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: every object is one we created and destroy exactly once.
-        // The renderer is freed only after its callback has been removed,
-        // which Core Audio guarantees is no longer running once
-        // `AudioDeviceDestroyIOProcID` returns.
+        // The clients are freed only after their callbacks have been
+        // removed; Core Audio guarantees a callback is no longer running
+        // once `AudioDeviceDestroyIOProcID` returns.
         unsafe {
-            if self.io_proc.is_some() {
-                if self.started {
-                    AudioDeviceStop(self.aggregate, self.io_proc);
+            for proc in &self.procs {
+                if proc.started {
+                    AudioDeviceStop(proc.device, proc.id);
                 }
-                AudioDeviceDestroyIOProcID(self.aggregate, self.io_proc);
+                AudioDeviceDestroyIOProcID(proc.device, proc.id);
             }
-            if !self.renderer.is_null() {
-                drop(Box::from_raw(self.renderer));
-            }
+            self.clients.clear();
             if self.aggregate != UNKNOWN {
                 AudioHardwareDestroyAggregateDevice(self.aggregate);
             }
@@ -427,8 +469,8 @@ impl Drop for Session {
     }
 }
 
-/// The IO callback: tap in, processed sound out.
-unsafe extern "C-unwind" fn io_proc(
+/// The IO callback: hands the cycle's buffers to the client.
+unsafe extern "C-unwind" fn io_proc<T: Cycle>(
     _device: AudioObjectID,
     _now: NonNull<AudioTimeStamp>,
     input: NonNull<AudioBufferList>,
@@ -437,19 +479,19 @@ unsafe extern "C-unwind" fn io_proc(
     _output_time: NonNull<AudioTimeStamp>,
     client: *mut c_void,
 ) -> OSStatus {
-    // SAFETY: `client` is the renderer installed with this callback and used
-    // by nothing else while the device runs. The lists hold `mNumberBuffers`
+    // SAFETY: `client` is the `T` installed with this callback and used by
+    // nothing else while the device runs. The lists hold `mNumberBuffers`
     // buffers each (the declared array of one is the usual C idiom for "one
     // or more"), valid for the duration of the call, and `RawBuffer` has the
     // layout of `AudioBuffer` (checked at compile time above).
     unsafe {
-        let renderer = &mut *client.cast::<Renderer>();
+        let client = &mut *client.cast::<T>();
         let buffers = |list: NonNull<AudioBufferList>| {
             let count = (*list.as_ptr()).mNumberBuffers as usize;
             let first = ptr::addr_of!((*list.as_ptr()).mBuffers).cast::<RawBuffer>();
             std::slice::from_raw_parts(first, count)
         };
-        renderer.render(buffers(input), buffers(output));
+        client.cycle(buffers(input), buffers(output));
     }
     0
 }
@@ -457,11 +499,19 @@ unsafe extern "C-unwind" fn io_proc(
 /// Asks Core Audio not to deliver the hardware's own inputs (a headset's
 /// microphone) to our callback: we never read them, and leaving them on
 /// makes macOS treat us as a microphone user. Purely cosmetic if it fails.
-fn switch_off_hardware_inputs(session: &Session, hardware_inputs: usize) {
+///
+/// `more_follow` says that the device has further input streams after the
+/// hardware's (the tap) which must stay on.
+fn switch_off_hardware_inputs(
+    device: AudioObjectID,
+    io_proc: AudioDeviceIOProcID,
+    hardware_inputs: usize,
+    more_follow: bool,
+) {
     if hardware_inputs == 0 {
         return;
     }
-    let Some(proc_ptr) = session.io_proc.and_then(|f| NonNull::new(f as *mut c_void)) else {
+    let Some(proc_ptr) = io_proc.and_then(|f| NonNull::new(f as *mut c_void)) else {
         return;
     };
     let address = address(kAudioDevicePropertyIOProcStreamUsage, kAudioObjectPropertyScopeInput);
@@ -469,7 +519,7 @@ fn switch_off_hardware_inputs(session: &Session, hardware_inputs: usize) {
     // SAFETY: valid pointers.
     let status = unsafe {
         AudioObjectGetPropertyDataSize(
-            session.aggregate,
+            device,
             NonNull::from(&address),
             0,
             ptr::null(),
@@ -490,7 +540,7 @@ fn switch_off_hardware_inputs(session: &Session, hardware_inputs: usize) {
         ptr::addr_of_mut!((*usage).mIOProc).write(proc_ptr);
         let mut io_size = size;
         let status = AudioObjectGetPropertyData(
-            session.aggregate,
+            device,
             NonNull::from(&address),
             0,
             ptr::null(),
@@ -504,7 +554,12 @@ fn switch_off_hardware_inputs(session: &Session, hardware_inputs: usize) {
         let room = (io_size as usize).saturating_sub(header) / 4;
         // Only when the layout is the expected "hardware inputs, then the
         // tap"; anything else is left exactly as it is.
-        if streams <= hardware_inputs || streams > room {
+        let expected = if more_follow {
+            streams > hardware_inputs
+        } else {
+            streams == hardware_inputs
+        };
+        if !expected || streams > room {
             return;
         }
         let flags = ptr::addr_of_mut!((*usage).mStreamIsOn).cast::<u32>();
@@ -512,7 +567,7 @@ fn switch_off_hardware_inputs(session: &Session, hardware_inputs: usize) {
             flags.add(i).write(0);
         }
         let status = AudioObjectSetPropertyData(
-            session.aggregate,
+            device,
             NonNull::from(&address),
             0,
             ptr::null(),
@@ -605,10 +660,12 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     let mut session = Session {
         tap: UNKNOWN,
         aggregate: UNKNOWN,
-        io_proc: None,
-        started: false,
-        renderer: ptr::null_mut(),
+        procs: Vec::new(),
+        clients: Vec::new(),
     };
+    // For experiments only: read the tap from an aggregate of its own and
+    // play on the device directly, instead of one aggregate for both.
+    let split = std::env::var("SOUNDS_GOOD_TAP_TOPOLOGY").as_deref() == Ok("split");
 
     // 1. The tap: everything played on the device's first stream by anyone
     //    but us, silenced at the device for as long as we are reading it.
@@ -687,16 +744,19 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     let sub_taps = NSArray::from_retained_slice(&[sub_tap]);
     let aggregate_uid = NSUUID::UUID().UUIDString();
     let aggregate_name = NSString::from_str("Sounds Good");
-    let composition = dictionary(&[
+    let mut entries: Vec<(&CStr, &AnyObject)> = vec![
         (kAudioAggregateDeviceNameKey, &aggregate_name),
         (kAudioAggregateDeviceUIDKey, &aggregate_uid),
         (kAudioAggregateDeviceIsPrivateKey, &yes),
         (kAudioAggregateDeviceIsStackedKey, &no),
-        (kAudioAggregateDeviceMainSubDeviceKey, &device_uid),
-        (kAudioAggregateDeviceSubDeviceListKey, &sub_devices),
         (kAudioAggregateDeviceTapListKey, &sub_taps),
         (kAudioAggregateDeviceTapAutoStartKey, &yes),
-    ]);
+    ];
+    if !split {
+        entries.push((kAudioAggregateDeviceMainSubDeviceKey, &device_uid));
+        entries.push((kAudioAggregateDeviceSubDeviceListKey, &sub_devices));
+    }
+    let composition = dictionary(&entries);
     // SAFETY: `NSDictionary` and `CFDictionary` are the same object type
     // (toll-free bridged), so the reference can be reinterpreted.
     let composition_cf: &CFDictionary = unsafe { &*Retained::as_ptr(&composition).cast::<CFDictionary>() };
@@ -744,30 +804,37 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         0 => DEFAULT_BUFFER_FRAMES,
         n => n,
     };
-    // SAFETY: the property is an `AudioValueRange`.
-    let range: Option<AudioValueRange> = unsafe {
-        get(
-            session.aggregate,
-            kAudioDevicePropertyBufferFrameSizeRange,
-            kAudioObjectPropertyScopeGlobal,
-        )
-    }
-    .ok();
-    let frames = match range {
-        Some(r) if r.mMinimum <= r.mMaximum => (wanted as f64).clamp(r.mMinimum, r.mMaximum) as u32,
-        _ => wanted,
+    let set_cycle = |object: AudioObjectID| {
+        // SAFETY: the property is an `AudioValueRange`.
+        let range: Option<AudioValueRange> = unsafe {
+            get(
+                object,
+                kAudioDevicePropertyBufferFrameSizeRange,
+                kAudioObjectPropertyScopeGlobal,
+            )
+        }
+        .ok();
+        let frames = match range {
+            Some(r) if r.mMinimum <= r.mMaximum => (wanted as f64).clamp(r.mMinimum, r.mMaximum) as u32,
+            _ => wanted,
+        };
+        // SAFETY: the property is a `u32`.
+        let status = unsafe {
+            set(
+                object,
+                kAudioDevicePropertyBufferFrameSize,
+                kAudioObjectPropertyScopeGlobal,
+                &frames,
+            )
+        };
+        if status != 0 {
+            log::debug!("could not set the IO cycle to {frames} frames ({})", describe(status));
+        }
+        frames
     };
-    // SAFETY: the property is a `u32`.
-    let status = unsafe {
-        set(
-            session.aggregate,
-            kAudioDevicePropertyBufferFrameSize,
-            kAudioObjectPropertyScopeGlobal,
-            &frames,
-        )
-    };
-    if status != 0 {
-        log::debug!("could not set the IO cycle to {frames} frames ({})", describe(status));
+    let frames = set_cycle(session.aggregate);
+    if split {
+        set_cycle(device.id);
     }
 
     if log::log_enabled!(log::Level::Debug) {
@@ -787,45 +854,45 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         }
     }
 
-    // 3. The IO callback. Creating it is what makes macOS ask for permission
-    //    the first time, and the call waits for the answer.
-    session.renderer = Box::into_raw(Box::new(Renderer::new(
-        AudioLink::new(shared.clone()),
-        rate as f32,
-        channels,
-    )));
-    // SAFETY: the callback and its renderer stay valid until `session` is
-    // dropped, which removes the callback first.
-    let status = unsafe {
-        AudioDeviceCreateIOProcID(
-            session.aggregate,
-            Some(io_proc),
-            session.renderer.cast(),
-            NonNull::from(&mut session.io_proc),
-        )
-    };
-    check(status, "attaching to the processing device")?;
-    log::debug!("IO callback attached");
+    // 3. The IO callbacks. Creating the one that reads the tap is what
+    //    makes macOS ask for permission the first time, and the call waits
+    //    for the answer.
+    if split {
+        let (capture, playback) = bridge(
+            BridgeConfig {
+                in_rate: rate as u32,
+                in_channels: channels,
+                out_rate: device_rate as u32,
+                out_channels: channels,
+                safety_ms: settings.safety_ms,
+            },
+            shared.clone(),
+        );
+        session.attach(session.aggregate, Feeder::new(capture, channels))?;
+        let playback = session.attach(device.id, Drain::new(playback, channels))?;
+        switch_off_hardware_inputs(device.id, playback, hardware_inputs, false);
+    } else {
+        let renderer = Renderer::new(AudioLink::new(shared.clone()), rate as f32, channels);
+        let io = session.attach(session.aggregate, renderer)?;
+        switch_off_hardware_inputs(session.aggregate, io, hardware_inputs, true);
+    }
+    log::debug!("IO callbacks attached");
     if stop.is_requested() {
         return Ok(Ended::Stopped);
     }
     if !has_capture_permission(session.tap) {
         return Err(NeedsUser(PERMISSION_HELP.into()).into());
     }
-    switch_off_hardware_inputs(&session, hardware_inputs);
 
     shared.sample_rate.store(rate as u32, Relaxed);
     shared.channels.store(channels as u32, Relaxed);
-    // SAFETY: valid device and callback.
-    let status = unsafe { AudioDeviceStart(session.aggregate, session.io_proc) };
-    if status != 0 {
+    if let Err(status) = session.start() {
         return Err(NeedsUser(format!(
             "starting audio failed ({}). {PERMISSION_HELP}",
             describe(status)
         ))
         .into());
     }
-    session.started = true;
     log::info!(
         "processing \"{}\" at {rate} Hz, {channels} channels, {frames} frames per cycle",
         device.name

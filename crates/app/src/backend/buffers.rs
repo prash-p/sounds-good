@@ -12,6 +12,7 @@ use std::ffi::c_void;
 
 use sounds_good_dsp::{db_to_lin, Processor};
 
+use crate::bridge::{CaptureSide, PlaybackSide};
 use crate::shared::{AudioLink, SmoothGain};
 
 /// One buffer of interleaved 32-bit float samples. Layout-compatible with
@@ -143,6 +144,15 @@ unsafe fn silence(buffers: &[RawBuffer]) {
     }
 }
 
+/// Something that handles one IO cycle of a device.
+pub trait Cycle {
+    /// # Safety
+    /// Every non-null buffer must point to `bytes` bytes of `f32`-aligned
+    /// memory, readable for `input` and writable for `output`, and no output
+    /// buffer may overlap any other buffer.
+    unsafe fn cycle(&mut self, input: &[RawBuffer], output: &[RawBuffer]);
+}
+
 /// Runs the processor between an input and an output buffer list within one
 /// IO cycle. Nothing here allocates, locks or blocks.
 pub struct Renderer {
@@ -203,6 +213,84 @@ impl Renderer {
     #[cfg(test)]
     pub fn latency_frames(&self) -> usize {
         self.processor.latency_frames()
+    }
+}
+
+impl Cycle for Renderer {
+    unsafe fn cycle(&mut self, input: &[RawBuffer], output: &[RawBuffer]) {
+        // SAFETY: same contract.
+        unsafe { self.render(input, output) }
+    }
+}
+
+/// Capture half for hosts that deliver input and take output in separate
+/// callbacks: hands the last buffers of each input cycle to a [`CaptureSide`].
+pub struct Feeder {
+    side: CaptureSide,
+    block: Vec<f32>,
+    channels: usize,
+}
+
+impl Feeder {
+    pub fn new(side: CaptureSide, channels: usize) -> Self {
+        Self {
+            side,
+            block: vec![0.0; BLOCK_FRAMES * channels],
+            channels,
+        }
+    }
+}
+
+impl Cycle for Feeder {
+    unsafe fn cycle(&mut self, input: &[RawBuffer], output: &[RawBuffer]) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { silence(output) };
+        let source = trailing(input, self.channels);
+        let frames = common_frames(source);
+        let mut done = 0;
+        while done < frames {
+            let n = (frames - done).min(BLOCK_FRAMES);
+            let block = &mut self.block[..n * self.channels];
+            // SAFETY: `done + n <= frames`, which every buffer holds.
+            unsafe { gather(source, done, n, block, self.channels) };
+            self.side.push(block, |s| s);
+            done += n;
+        }
+    }
+}
+
+/// Playback half: fills each output cycle from a [`PlaybackSide`], which
+/// does the processing.
+pub struct Drain {
+    side: PlaybackSide,
+    block: Vec<f32>,
+    channels: usize,
+}
+
+impl Drain {
+    pub fn new(side: PlaybackSide, channels: usize) -> Self {
+        Self {
+            side,
+            block: vec![0.0; BLOCK_FRAMES * channels],
+            channels,
+        }
+    }
+}
+
+impl Cycle for Drain {
+    unsafe fn cycle(&mut self, _input: &[RawBuffer], output: &[RawBuffer]) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { silence(output) };
+        let frames = common_frames(output);
+        let mut done = 0;
+        while done < frames {
+            let n = (frames - done).min(BLOCK_FRAMES);
+            let block = &mut self.block[..n * self.channels];
+            self.side.render(block);
+            // SAFETY: `done + n <= frames`, which every buffer holds.
+            unsafe { scatter(block, self.channels, output, done, n) };
+            done += n;
+        }
     }
 }
 
@@ -441,5 +529,61 @@ mod tests {
         assert!(peak > 0.0 && peak <= ceiling * 1.001, "peak {peak}, limit {ceiling}");
         assert!(shared.blocks.load(std::sync::atomic::Ordering::Relaxed) >= 200);
         assert!(shared.meters().leveler_gain_db < -1.0);
+    }
+
+    #[test]
+    fn separate_capture_and_playback_carry_the_sound_across() {
+        use crate::bridge::{bridge, BridgeConfig};
+
+        let params = Params {
+            enabled: false,
+            ..Params::default()
+        };
+        let shared = Arc::new(Shared::new(&params, 0.0));
+        let (capture, playback) = bridge(
+            BridgeConfig {
+                in_rate: 48_000,
+                in_channels: 2,
+                out_rate: 48_000,
+                out_channels: 2,
+                safety_ms: 2.0,
+            },
+            shared.clone(),
+        );
+        let mut feeder = Feeder::new(capture, 2);
+        let mut drain = Drain::new(playback, 2);
+
+        // A ramp in, behind a microphone buffer that must be ignored.
+        let frames = 256;
+        let step = 1e-5;
+        let mut heard = Vec::new();
+        for cycle in 0..400 {
+            let mut mic = Owned::filled(1, frames, |_, _| 0.9);
+            let mut tap = Owned::filled(2, frames, |i, c| {
+                let v = (cycle * frames + i) as f32 * step;
+                if c == 0 {
+                    v
+                } else {
+                    -v
+                }
+            });
+            unsafe { feeder.cycle(&[mic.raw(), tap.raw()], &[]) };
+            let mut out = Owned::filled(2, frames, |_, _| 0.5);
+            unsafe { drain.cycle(&[], &[out.raw()]) };
+            heard.extend_from_slice(&out.samples);
+        }
+        // Once it flows, the output is the ramp itself, some frames late:
+        // every frame continues the previous one, and left mirrors right.
+        let tail = &heard[heard.len() - 2 * 20_000..];
+        for pair in tail.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            assert!((pair[1][0] - pair[0][0] - step).abs() < step * 0.05, "{pair:?}");
+            assert_eq!(pair[0][0], -pair[0][1]);
+        }
+        assert!(tail[0] > 0.0 && tail[0] < 0.9);
+        assert_eq!(shared.dropouts.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The delay it reports is the look-ahead plus a few milliseconds of
+        // buffer, not more.
+        let delay_ms = shared.latency_us.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+        assert!((1.5..25.0).contains(&delay_ms), "{delay_ms} ms");
     }
 }

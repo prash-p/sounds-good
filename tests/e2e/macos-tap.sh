@@ -166,26 +166,25 @@ sys.exit(0 if ok else 1)
 PY
 
 echo "== clicks: how much later do they arrive?"
-printf '%-34s %-8s %-6s %s\n' "player" "our" "drift" "added delay"
-printf '%-34s %-8s %-6s %s\n' "" "cycle" "comp." "(samples at 48 kHz)"
-measure() { # measure LABEL PLAYER-COMMAND OUR-CYCLE DRIFT
+printf '%-32s %-10s %-6s %s\n' "player" "topology" "cycle" "added delay (samples at 48 kHz)"
+measure() { # measure LABEL PLAYER-COMMAND TOPOLOGY OUR-CYCLE
     local name="clicks-$RANDOM"
-    SOUNDS_GOOD_TAP_DRIFT=$4 pass "$name" "$2" --bypass --quiet --buffer-frames "$3"
+    SOUNDS_GOOD_TAP_TOPOLOGY=$3 pass "$name" "$2" --bypass --quiet --buffer-frames "$4"
     local delay
     delay=$(delay_of "$name")
-    printf '%-34s %-8s %-6s %s\n' "$1" "$3" "$4" "$delay"
-    grep -h "cycle .* frames" "$WORK/$name.log" | sed 's/^.*tap\] /    /' || true
+    printf '%-32s %-10s %-6s %s\n' "$1" "$3" "$4" "$delay"
+    grep -h "cycle .* frames\|^stopping\|^error\|WARN" "$WORK/$name.log" | sed 's/^.*tap\] //; s/^/    /' || true
     LAST_DELAY=$delay
 }
-measure "afplay"                        "afplay $WORK/clicks.wav"      256 0
+measure "afplay"                         "afplay $WORK/clicks.wav"     combined 256
 DEFAULT_DELAY=$LAST_DELAY
-measure "afplay"                        "afplay $WORK/clicks.wav"      256 1
-measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"   256 0
-measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"   256 1
-measure "low-latency player, 512 frames" "$PLAY $WORK/clicks.wav 512"   256 0
-measure "low-latency player, 2048 frames" "$PLAY $WORK/clicks.wav 2048" 256 0
-measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"   64  0
-measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"   1024 0
+measure "afplay"                         "afplay $WORK/clicks.wav"     split    256
+measure "low-latency player, 512 frames" "$PLAY $WORK/clicks.wav 512"  combined 256
+measure "low-latency player, 512 frames" "$PLAY $WORK/clicks.wav 512"  split    256
+measure "low-latency player, 512 frames" "$PLAY $WORK/clicks.wav 512"  split    128
+measure "low-latency player, 512 frames" "$PLAY $WORK/clicks.wav 512"  split    64
+measure "low-latency player, 512 frames" "$PLAY $WORK/clicks.wav 512"  split    512
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  split    256
 
 echo "== verdict"
 case "$DEFAULT_DELAY" in
