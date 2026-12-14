@@ -73,9 +73,15 @@ jobs:
           ./target/release/sounds-good.exe devices
       - name: Install a virtual audio cable
         uses: LABSN/sound-ci-helpers@v1
-      - name: Turn the virtual cable up
+      - name: Prepare the virtual cable
         shell: powershell
-        run: tests/e2e/windows-volume.ps1
+        run: |
+          tests/e2e/windows-volume.ps1
+          # Let programs record from the cable's recording end.
+          $store = 'SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+          reg add "HKLM\$store" /v Value /t REG_SZ /d Allow /f
+          reg add "HKCU\$store" /v Value /t REG_SZ /d Allow /f
+          reg add "HKCU\$store\NonPackaged" /v Value /t REG_SZ /d Allow /f
       - name: End-to-end test through the virtual cable
         shell: bash
         run: |
