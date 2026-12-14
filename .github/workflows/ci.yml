@@ -91,7 +91,7 @@ jobs:
           ./target/release/sounds-good devices
       - name: End-to-end test of the tap route with a loopback device
         run: |
-          cargo build --release --example record
+          cargo build --release --examples
           tests/e2e/macos-tap.sh
       - uses: actions/upload-artifact@v4
         with:

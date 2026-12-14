@@ -35,19 +35,20 @@ use objc2_core_audio::{
     kAudioAggregateDeviceNameKey, kAudioAggregateDeviceSubDeviceListKey, kAudioAggregateDeviceTapAutoStartKey,
     kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioDevicePropertyBufferFrameSize,
     kAudioDevicePropertyBufferFrameSizeRange, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyIOProcStreamUsage, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreams,
-    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeBluetooth,
-    kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeVirtual, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioHardwarePropertyDevices, kAudioHardwarePropertyProcessObjectList,
-    kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput,
-    kAudioObjectSystemObject, kAudioProcessPropertyPID, kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey,
-    kAudioSubTapUIDKey, kAudioTapPropertyDescription, kAudioTapPropertyFormat, AudioDeviceCreateIOProcID,
-    AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
-    AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice,
-    AudioHardwareDestroyProcessTap, AudioHardwareIOProcStreamUsage, AudioObjectGetPropertyData,
-    AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
-    AudioObjectPropertySelector, AudioObjectSetPropertyData, CATapDescription, CATapMuteBehavior,
+    kAudioDevicePropertyIOProcStreamUsage, kAudioDevicePropertyLatency, kAudioDevicePropertyNominalSampleRate,
+    kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreams, kAudioDevicePropertyTransportType,
+    kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+    kAudioDeviceTransportTypeVirtual, kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyTranslatePIDToProcessObject,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    kAudioProcessPropertyPID, kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
+    kAudioTapPropertyDescription, kAudioTapPropertyFormat, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID,
+    AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop, AudioHardwareCreateAggregateDevice,
+    AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap,
+    AudioHardwareIOProcStreamUsage, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
+    AudioObjectPropertyAddress, AudioObjectPropertyScope, AudioObjectPropertySelector, AudioObjectSetPropertyData,
+    CATapDescription, CATapMuteBehavior,
 };
 use objc2_core_audio_types::{
     kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatLinearPCM, AudioBuffer, AudioBufferList,
@@ -669,6 +670,12 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         transport(device.id),
         kAudioDeviceTransportTypeBluetooth | kAudioDeviceTransportTypeBluetoothLE | kAudioDeviceTransportTypeVirtual
     );
+    // For experiments only.
+    let drift = match std::env::var("SOUNDS_GOOD_TAP_DRIFT").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => drift,
+    };
     let yes = NSNumber::new_bool(true);
     let no = NSNumber::new_bool(false);
     let sub_device = dictionary(&[(kAudioSubDeviceUIDKey, &device_uid)]);
@@ -761,6 +768,23 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     };
     if status != 0 {
         log::debug!("could not set the IO cycle to {frames} frames ({})", describe(status));
+    }
+
+    if log::log_enabled!(log::Level::Debug) {
+        let frames_of = |object, selector, scope| {
+            // SAFETY: these properties are `u32` frame counts.
+            unsafe { get::<u32>(object, selector, scope) }.map_or(-1, |v| v as i64)
+        };
+        for (name, object) in [("aggregate", session.aggregate), ("device", device.id)] {
+            log::debug!(
+                "{name}: cycle {} frames; input latency {} + safety {}; output latency {} + safety {}; drift compensation {drift}",
+                frames_of(object, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal),
+                frames_of(object, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput),
+                frames_of(object, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput),
+                frames_of(object, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput),
+                frames_of(object, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput),
+            );
+        }
     }
 
     // 3. The IO callback. Creating it is what makes macOS ask for permission

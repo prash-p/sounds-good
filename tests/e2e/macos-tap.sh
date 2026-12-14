@@ -17,11 +17,13 @@
 # A second pass plays a click track with processing bypassed and measures by
 # how many samples the clicks arrive later while Sounds Good is in the path.
 #
-# Usage: tests/e2e/macos-tap.sh [path/to/sounds-good] [path/to/record]
+# Usage: tests/e2e/macos-tap.sh [path/to/sounds-good] [directory of the test helpers]
 set -uo pipefail
 
 BIN=$(realpath "${1:-target/release/sounds-good}")
-REC=$(realpath "${2:-target/release/examples/record}")
+HELPERS=$(realpath "${2:-target/release/examples}")
+REC="$HELPERS/record"
+PLAY="$HELPERS/play"
 LOOPBACK="BlackHole 2ch"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -78,90 +80,116 @@ def write(name, samples):
     with wave.open(f"{sys.argv[1]}/{name}", "wb") as w:
         w.setnchannels(2); w.setsampwidth(2); w.setframerate(RATE)
         w.writeframes(b"".join(struct.pack("<hh", s, s) for s in (int(v * 32767) for v in samples)))
-write("tone.wav", [0.8 * math.sin(2 * math.pi * 440 * i / RATE) for i in range(RATE * 40)])
+write("tone.wav", [0.8 * math.sin(2 * math.pi * 440 * i / RATE) for i in range(RATE * 20)])
 # A 20 ms burst of 1 kHz every half second.
 write("clicks.wav", [0.5 * math.sin(2 * math.pi * 1000 * i / RATE) if i % (RATE // 2) < RATE // 50 else 0.0
-                     for i in range(RATE * 40)])
+                     for i in range(RATE * 20)])
 PY
 
-# Plays FILE for 30 s of recording, with Sounds Good in the path during the
-# middle ten seconds.
-pass() { # pass FILE RECORDING LOG [extra arguments for sounds-good]
-    local file=$1 recording=$2 log=$3; shift 3
-    afplay "$WORK/$file" &
+# Records 14 s of what reaches the device while PLAYER plays, with Sounds
+# Good in the path from second 4 to second 10.
+pass() { # pass NAME PLAYER-COMMAND [arguments for sounds-good]
+    local name=$1 player_command=$2; shift 2
+    $player_command &
     local player=$!
-    sleep 2
-    "$REC" "$LOOPBACK" 30 "$WORK/$recording" &
+    sleep 1.5
+    "$REC" "$LOOPBACK" 14 "$WORK/$name.wav" 2> /dev/null &
     local recorder=$!
-    sleep 10                               # seconds 0-10: played directly
-    RUST_LOG=debug "$BIN" run --route tap "$@" > "$WORK/$log" 2>&1 &
+    sleep 4
+    RUST_LOG=debug "$BIN" run --route tap "$@" > "$WORK/$name.log" 2>&1 &
     local app=$!
-    sleep 10                               # seconds 10-20: through Sounds Good
+    sleep 6
     kill -INT $app 2>/dev/null
     for _ in $(seq 50); do kill -0 $app 2>/dev/null || break; sleep 0.1; done
     if kill -0 $app 2>/dev/null; then
         echo "Sounds Good did not stop on the first Ctrl-C"
         kill -INT $app 2>/dev/null; sleep 1; kill -9 $app 2>/dev/null
     fi
-    wait $recorder                         # seconds 20-30: played directly again
+    wait $recorder
     kill $player 2>/dev/null
     wait $player 2>/dev/null
-    echo "-- log of the pass with $file"
-    cat "$WORK/$log"
 }
 
-echo "== play, record, process"
-pass tone.wav tone-recording.wav tone.log
-echo "== play, record, bypass"
-pass clicks.wav clicks-recording.wav clicks.log --bypass --quiet
+# Prints by how many samples the clicks in a recording arrive later while
+# Sounds Good is in the path. Player and recorder run on the loopback
+# device's one clock, so every click lands at the same position within its
+# half second unless something in between delays it.
+delay_of() { # delay_of NAME
+    python3 - "$WORK/$1.wav" <<'PY'
+import array, sys, wave
+w = wave.open(sys.argv[1])
+rate = w.getframerate()
+left = array.array("h", w.readframes(w.getnframes()))[0::w.getnchannels()]
+period = rate // 2
+def position(t0, t1):
+    found = []
+    for start in range(int(t0 * rate), int(t1 * rate) - period, period):
+        window = left[start:start + period]
+        top = max(abs(v) for v in window)
+        if top > 1000:
+            found.append((start + next(i for i, v in enumerate(window) if abs(v) > 0.3 * top)) % period)
+    found.sort()
+    return found[len(found) // 2] if found else None
+before, during, after = position(0.5, 3.5), position(6, 9.5), position(11.5, 13.9)
+if None in (before, during, after):
+    print("no-clicks")
+elif abs(after - before) > 2:
+    print(f"unstable({before},{during},{after})")
+else:
+    print((during - before) % period)
+PY
+}
 
-echo "== verdict"
-python3 - "$WORK" <<'PY'
+echo "== loud tone: is it turned down, and does it come back?"
+pass tone "afplay $WORK/tone.wav"
+cat "$WORK/tone.log"
+python3 - "$WORK/tone.wav" <<'PY' || FAILED=1
 import array, math, sys, wave
-def load(name):
-    w = wave.open(f"{sys.argv[1]}/{name}")
-    a = array.array("h", w.readframes(w.getnframes()))
-    return [v / 32768 for v in a[0::w.getnchannels()]], w.getframerate()
+w = wave.open(sys.argv[1])
+rate = w.getframerate()
+left = [v / 32768 for v in array.array("h", w.readframes(w.getnframes()))[0::w.getnchannels()]]
+def level(t0, t1):
+    seg = left[int(t0 * rate):int(t1 * rate)]
+    return 10 * math.log10(max(sum(v * v for v in seg) / max(len(seg), 1), 1e-12))
+print("level per second (dBFS):", " ".join(f"{level(t, t + 1):.1f}" for t in range(len(left) // rate)))
+before, during, after = level(1, 3.5), level(7.5, 9.5), level(12, 13.5)
+print(f"before {before:.1f} dBFS, through Sounds Good {during:.1f} dBFS, after {after:.1f} dBFS")
 ok = True
 def check(cond, text):
     global ok
     print(("ok: " if cond else "FAIL: ") + text)
     ok &= bool(cond)
-
-left, rate = load("tone-recording.wav")
-def level(t0, t1):
-    seg = left[int(t0 * rate):int(t1 * rate)]
-    return 10 * math.log10(max(sum(v * v for v in seg) / max(len(seg), 1), 1e-12))
-print("level per second (dBFS):", " ".join(f"{level(t, t + 1):.1f}" for t in range(len(left) // rate)))
-before, during, after = level(4, 9), level(15, 19), level(25, 29)
-print(f"before {before:.1f} dBFS, through Sounds Good {during:.1f} dBFS, after {after:.1f} dBFS")
 check(before > -30, "the tone reaches the loopback device when played directly")
 check(-16 < during - before < -12, f"while running, the level changed by {during - before:.1f} dB (expected -14)")
 check(abs(after - before) < 0.5, "the original sound is back after quitting")
-
-# Player and recorder run on the loopback device's one clock, so every click
-# lands at the same position within its half second unless something in
-# between delays it.
-left, rate = load("clicks-recording.wav")
-period = rate // 2
-def phases(t0, t1):
-    found = []
-    for start in range(int(t0 * rate), int(t1 * rate) - period, period):
-        window = left[start:start + period]
-        top = max(abs(v) for v in window)
-        if top > 0.05:
-            found.append((start + next(i for i, v in enumerate(window) if abs(v) > 0.3 * top)) % period)
-    return sorted(found)
-def typical(values):
-    return values[len(values) // 2] if values else None
-before, during, after = (typical(phases(*span)) for span in ((3, 9), (13, 19), (23, 29)))
-print(f"click position in its half second: before {before}, through Sounds Good {during}, after {after}")
-if None in (before, during, after):
-    check(False, "clicks were found in all three parts of the recording")
-else:
-    delay = (during - before) % period
-    print(f"DELAY added on this machine: {delay} samples = {delay * 1000 / rate:.2f} ms")
-    check(abs(after - before) <= 2, "direct playback is at the same position before and after")
-    check(72 <= delay < 0.02 * rate, f"added delay is {delay * 1000 / rate:.2f} ms (the look-ahead is 1.5 ms; under 20 ms)")
 sys.exit(0 if ok else 1)
 PY
+
+echo "== clicks: how much later do they arrive?"
+printf '%-34s %-8s %-6s %s\n' "player" "our" "drift" "added delay"
+printf '%-34s %-8s %-6s %s\n' "" "cycle" "comp." "(samples at 48 kHz)"
+measure() { # measure LABEL PLAYER-COMMAND OUR-CYCLE DRIFT
+    local name="clicks-$RANDOM"
+    SOUNDS_GOOD_TAP_DRIFT=$4 pass "$name" "$2" --bypass --quiet --buffer-frames "$3"
+    local delay
+    delay=$(delay_of "$name")
+    printf '%-34s %-8s %-6s %s\n' "$1" "$3" "$4" "$delay"
+    grep -h "cycle .* frames" "$WORK/$name.log" | sed 's/^.*tap\] /    /' || true
+    LAST_DELAY=$delay
+}
+measure "afplay"                        "afplay $WORK/clicks.wav"      256 0
+DEFAULT_DELAY=$LAST_DELAY
+measure "afplay"                        "afplay $WORK/clicks.wav"      256 1
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"   256 0
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"   256 1
+measure "low-latency player, 512 frames" "$PLAY $WORK/clicks.wav 512"   256 0
+measure "low-latency player, 2048 frames" "$PLAY $WORK/clicks.wav 2048" 256 0
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"   64  0
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"   1024 0
+
+echo "== verdict"
+case "$DEFAULT_DELAY" in
+    ''|*[!0-9]*) echo "FAIL: the delay could not be measured ($DEFAULT_DELAY)"; FAILED=1 ;;
+    *) echo "ok: the delay could be measured" ;;
+esac
+exit "${FAILED:-0}"

@@ -71,6 +71,9 @@ struct RunArgs {
     /// Device to play on (an id from `sounds-good devices`)
     #[arg(long)]
     output: Option<String>,
+    /// Frames per audio cycle to ask the devices for [default: saved settings, normally automatic]
+    #[arg(long)]
+    buffer_frames: Option<u32>,
     /// Route the sound without processing it (for measuring the delay of a route)
     #[arg(long)]
     bypass: bool,
@@ -214,6 +217,9 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
     }
     if args.output.is_some() {
         settings.output_device = args.output.clone();
+    }
+    if let Some(frames) = args.buffer_frames {
+        settings.buffer_frames = frames;
     }
     settings.params.enabled = !args.bypass;
 
