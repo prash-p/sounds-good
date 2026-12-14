@@ -72,8 +72,13 @@ jobs:
           ./target/release/sounds-good.exe --version
           ./target/release/sounds-good.exe devices
       - name: Install a virtual audio cable
+        # Downloaded from the maker's site, which is not always reachable.
+        # Without a cable the test below reports a warning and skips.
+        id: cable
+        continue-on-error: true
         uses: LABSN/sound-ci-helpers@v1
       - name: Prepare the virtual cable
+        if: steps.cable.outcome == 'success'
         shell: powershell
         run: |
           tests/e2e/windows-volume.ps1
