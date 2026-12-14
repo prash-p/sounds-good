@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
-use sounds_good_dsp::{Params, Preset};
+use sounds_good_dsp::Preset;
 
 use config::{Route, Settings};
 use engine::Engine;
@@ -232,9 +232,4 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
     eprintln!("\nstopping");
     engine.stop();
     Ok(())
-}
-
-#[allow(dead_code)]
-fn default_params() -> Params {
-    Params::default()
 }

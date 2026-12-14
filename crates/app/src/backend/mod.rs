@@ -44,6 +44,7 @@ pub struct DeviceList {
 }
 
 /// Routes that work on this platform, best first.
+#[allow(clippy::vec_init_then_push)] // the list depends on the platform
 pub fn available_routes() -> Vec<Route> {
     let mut routes = Vec::new();
     #[cfg(target_os = "linux")]

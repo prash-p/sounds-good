@@ -146,12 +146,16 @@ mod tests {
 
     #[test]
     fn round_trips_through_toml() {
-        let mut s = Settings::default();
-        s.params = Params::preset(Preset::Night);
-        s.params.target_lufs = -16.0;
-        s.volume_db = -6.0;
-        s.route = Route::Devices;
-        s.capture_device = Some("WASAPI:{abc}".into());
+        let s = Settings {
+            params: Params {
+                target_lufs: -16.0,
+                ..Params::preset(Preset::Night)
+            },
+            volume_db: -6.0,
+            route: Route::Devices,
+            capture_device: Some("WASAPI:{abc}".into()),
+            ..Settings::default()
+        };
         let text = toml::to_string_pretty(&s).unwrap();
         assert_eq!(Settings::parse(&text).unwrap(), s);
     }
@@ -185,8 +189,10 @@ mod tests {
     fn save_and_load_file() {
         let dir = std::env::temp_dir().join(format!("sounds-good-test-{}", std::process::id()));
         let path = dir.join("nested").join("config.toml");
-        let mut s = Settings::default();
-        s.volume_db = -9.0;
+        let s = Settings {
+            volume_db: -9.0,
+            ..Settings::default()
+        };
         s.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), s);
         assert_eq!(

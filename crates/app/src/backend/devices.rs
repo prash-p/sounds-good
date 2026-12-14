@@ -32,6 +32,18 @@ const OUTPUTS_CAN_BE_CAPTURED: bool = cfg!(windows);
 /// on both sides means the sound would be fed back into itself.
 const SAME_ID_MEANS_FEEDBACK: bool = !cfg!(target_os = "linux");
 
+/// What to tell someone who has nothing set up to capture from yet.
+const NO_SOURCE_HELP: &str = if cfg!(windows) {
+    "no virtual audio device found. Install VB-CABLE, make \"CABLE Input\" the default output \
+     in the Windows sound settings and start again, or pick a spare output to capture under \
+     Devices and routing"
+} else if cfg!(target_os = "macos") {
+    "no virtual audio device found. Install BlackHole, make it the system output and start \
+     again, or pick the device to capture under Devices and routing"
+} else {
+    "pick the device to capture (a monitor source) under Devices and routing"
+};
+
 const STREAM_TIMEOUT: Option<Duration> = Some(Duration::from_secs(5));
 
 fn name_of(device: &cpal::Device) -> String {
@@ -101,18 +113,16 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
     let devices = all_devices(host)?;
     let find = |wanted: &str| devices.iter().find(|(_, id, _)| id == wanted);
     let default_out = host.default_output_device().and_then(|d| id_of(&d));
-    let default_in = host.default_input_device().and_then(|d| id_of(&d));
-
     let can_capture =
         |d: &cpal::Device| d.supports_input() || (OUTPUTS_CAN_BE_CAPTURED && d.supports_output());
 
     let capture = match &settings.capture_device {
         Some(id) => find(id).ok_or_else(|| anyhow!("the capture device is not connected"))?,
         None => {
-            // Prefer a virtual device: that is where system audio is sent on
-            // purpose. On Windows the default output is the natural choice
-            // (the user points the system at the cable). Otherwise fall back
-            // to the default input.
+            // Only ever pick a virtual device by ourselves: that is where
+            // system audio is sent on purpose. Guessing anything else (the
+            // default input is usually a microphone) could send a live
+            // microphone to the speakers.
             let default_virtual_out = default_out
                 .as_deref()
                 .and_then(find)
@@ -121,16 +131,14 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
                 .or_else(|| {
                     devices
                         .iter()
-                        .find(|(d, _, name)| can_capture(d) && looks_virtual(name))
+                        .find(|(d, _, name)| d.supports_input() && looks_virtual(name))
                 })
                 .or_else(|| {
-                    if OUTPUTS_CAN_BE_CAPTURED {
-                        default_out.as_deref().and_then(find)
-                    } else {
-                        default_in.as_deref().and_then(find)
-                    }
+                    devices
+                        .iter()
+                        .find(|(d, _, name)| can_capture(d) && looks_virtual(name))
                 })
-                .ok_or_else(|| anyhow!("no device to capture system audio from was found"))?
+                .ok_or_else(|| anyhow!(NO_SOURCE_HELP))?
         }
     };
     if !can_capture(&capture.0) {
@@ -195,10 +203,18 @@ impl Failure {
     fn callback(self: &Arc<Self>, what: &'static str, shared: Arc<Shared>) -> impl FnMut(cpal::Error) + Send + 'static {
         let me = self.clone();
         move |err: cpal::Error| {
-            if err.kind() == ErrorKind::Xrun {
+            match err.kind() {
                 // The device itself glitched; nothing to restart.
-                shared.dropouts.fetch_add(1, Relaxed);
-                return;
+                ErrorKind::Xrun => {
+                    shared.dropouts.fetch_add(1, Relaxed);
+                    return;
+                }
+                // The system refused real-time priority; audio still runs.
+                ErrorKind::RealtimeDenied => {
+                    log::warn!("{what}: no real-time priority ({err})");
+                    return;
+                }
+                _ => {}
             }
             if let Ok(mut m) = me.message.lock() {
                 m.get_or_insert_with(|| format!("{what} stopped: {err}"));

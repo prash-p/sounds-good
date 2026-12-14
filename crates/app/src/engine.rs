@@ -43,6 +43,7 @@ impl Stop {
 
     /// Registers a function to call when a stop is requested. It is called
     /// immediately if that already happened.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn on_stop(&self, waker: impl Fn() + Send + 'static) {
         let mut wakers = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_requested() {

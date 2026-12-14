@@ -39,6 +39,10 @@ const CHANNELS: usize = 2;
 const MAX_QUANTUM: usize = 8192;
 const SAMPLE_BYTES: usize = std::mem::size_of::<f32>();
 
+/// `-EPIPE`: what the core reports when the daemon goes away.
+const CONNECTION_LOST: i32 = -32;
+const ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 const KEY_DEFAULT: &str = "default.audio.sink";
 const KEY_CONFIGURED: &str = "default.configured.audio.sink";
 
@@ -191,11 +195,15 @@ impl Connection {
     }
 
     /// Runs the loop until the server has answered everything sent so far.
+    /// Fails instead of waiting forever if the connection is lost meanwhile.
     fn roundtrip(&self) -> anyhow::Result<()> {
         let done = Rc::new(std::cell::Cell::new(false));
+        let lost = Rc::new(std::cell::Cell::new(false));
         let pending = self.core.sync(0).context("PipeWire sync")?;
         let d = done.clone();
         let l = self.mainloop.clone();
+        let lost_flag = lost.clone();
+        let lost_loop = self.mainloop.clone();
         let _listener = self
             .core
             .add_listener_local()
@@ -205,9 +213,30 @@ impl Connection {
                     l.quit();
                 }
             })
+            .error(move |id, _seq, res, _message| {
+                if id == pw::core::PW_ID_CORE && res == CONNECTION_LOST {
+                    lost_flag.set(true);
+                    lost_loop.quit();
+                }
+            })
             .register();
-        while !done.get() {
+        // A server that stops answering without closing the connection must
+        // not hang us either.
+        let timed_out = lost.clone();
+        let timeout_loop = self.mainloop.clone();
+        let timer = self.mainloop.loop_().add_timer(move |_| {
+            timed_out.set(true);
+            timeout_loop.quit();
+        });
+        timer
+            .update_timer(Some(ROUNDTRIP_TIMEOUT), None)
+            .into_result()
+            .context("arming the PipeWire timeout")?;
+        while !done.get() && !lost.get() {
             self.mainloop.run();
+        }
+        if !done.get() {
+            bail!("connection to PipeWire lost");
         }
         Ok(())
     }
@@ -559,7 +588,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         .add_listener_local()
         .error(move |id, _seq, res, message| {
             log::warn!("PipeWire error on object {id}: {message} ({res})");
-            if id == pw::core::PW_ID_CORE && res == -32 {
+            if id == pw::core::PW_ID_CORE && res == CONNECTION_LOST {
                 core_failure
                     .borrow_mut()
                     .get_or_insert("connection to PipeWire lost".to_string());
