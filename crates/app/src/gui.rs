@@ -169,8 +169,8 @@ impl App {
         if self.last_sample.elapsed() >= SAMPLE_INTERVAL {
             self.last_sample = Instant::now();
             let m = self.shared.meters();
-            let sample = (self.audio_is_flowing() && m.input_lufs > GRAPH_MIN - 20.0)
-                .then_some((m.input_lufs, m.output_lufs));
+            let sample =
+                (self.audio_is_flowing() && m.input_lufs > GRAPH_MIN - 20.0).then_some((m.input_lufs, m.output_lufs));
             self.history.push(sample);
         }
         if self.unsaved_since.is_some_and(|t| t.elapsed() >= SAVE_DELAY) {
@@ -365,9 +365,8 @@ impl App {
                 }
                 ui.end_row();
 
-                ui.label("Loudness").on_hover_text(
-                    "The level everything is brought towards. Raise it if things are too quiet overall",
-                );
+                ui.label("Loudness")
+                    .on_hover_text("The level everything is brought towards. Raise it if things are too quiet overall");
                 let mut target = self.settings.params.target_lufs;
                 if ui
                     .add(
@@ -415,95 +414,139 @@ impl App {
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
                 let mut amount = p.leveler_amount * 100.0;
-                changed |= row(ui, &mut amount, Row {
-                    label: "Leveling",
-                    hint: "How much of the difference between quiet and loud is removed",
-                    range: 0.0..=100.0,
-                    suffix: " %",
-                    decimals: 0,
-                    log: false,
-                });
+                changed |= row(
+                    ui,
+                    &mut amount,
+                    Row {
+                        label: "Leveling",
+                        hint: "How much of the difference between quiet and loud is removed",
+                        range: 0.0..=100.0,
+                        suffix: " %",
+                        decimals: 0,
+                        log: false,
+                    },
+                );
                 p.leveler_amount = amount / 100.0;
-                changed |= row(ui, &mut p.max_boost_db, Row {
-                    label: "Most boost",
-                    hint: "Limit on how far quiet scenes are turned up",
-                    range: 0.0..=36.0,
-                    suffix: " dB",
-                    decimals: 0,
-                    log: false,
-                });
-                changed |= row(ui, &mut p.max_cut_db, Row {
-                    label: "Most cut",
-                    hint: "Limit on how far loud scenes are turned down",
-                    range: 0.0..=36.0,
-                    suffix: " dB",
-                    decimals: 0,
-                    log: false,
-                });
-                changed |= row(ui, &mut p.leveler_attack_s, Row {
-                    label: "Turn down in",
-                    hint: "How quickly a loud scene is turned down",
-                    range: 0.05..=2.0,
-                    suffix: " s",
-                    decimals: 2,
-                    log: true,
-                });
-                changed |= row(ui, &mut p.leveler_release_s, Row {
-                    label: "Turn up in",
-                    hint: "How quickly a quiet scene is turned up",
-                    range: 0.2..=10.0,
-                    suffix: " s",
-                    decimals: 1,
-                    log: true,
-                });
-                changed |= row(ui, &mut p.leveler_hold_s, Row {
-                    label: "Wait before turning up",
-                    hint: "Bridges the gaps between words",
-                    range: 0.0..=2.0,
-                    suffix: " s",
-                    decimals: 2,
-                    log: false,
-                });
-                changed |= row(ui, &mut p.gate_lufs, Row {
-                    label: "Ignore below",
-                    hint: "Quieter than this counts as silence and is not turned up",
-                    range: -80.0..=-35.0,
-                    suffix: " LUFS",
-                    decimals: 0,
-                    log: false,
-                });
-                changed |= row(ui, &mut p.comp_threshold_db, Row {
-                    label: "Compressor starts",
-                    hint: "How far above the loudness setting the compressor starts working",
-                    range: 0.0..=18.0,
-                    suffix: " dB",
-                    decimals: 0,
-                    log: false,
-                });
-                changed |= row(ui, &mut p.comp_ratio, Row {
-                    label: "Compressor ratio",
-                    hint: "1 switches the compressor off",
-                    range: 1.0..=10.0,
-                    suffix: " : 1",
-                    decimals: 1,
-                    log: false,
-                });
-                changed |= row(ui, &mut p.ceiling_db, Row {
-                    label: "Peak ceiling",
-                    hint: "Peaks never go above this",
-                    range: -12.0..=0.0,
-                    suffix: " dBFS",
-                    decimals: 1,
-                    log: false,
-                });
-                changed |= row(ui, &mut p.lookahead_ms, Row {
-                    label: "Look-ahead",
-                    hint: "Lets the limiter act smoothly. This is the delay the processing adds",
-                    range: 0.0..=sounds_good_dsp::MAX_LOOKAHEAD_MS,
-                    suffix: " ms",
-                    decimals: 1,
-                    log: false,
-                });
+                changed |= row(
+                    ui,
+                    &mut p.max_boost_db,
+                    Row {
+                        label: "Most boost",
+                        hint: "Limit on how far quiet scenes are turned up",
+                        range: 0.0..=36.0,
+                        suffix: " dB",
+                        decimals: 0,
+                        log: false,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.max_cut_db,
+                    Row {
+                        label: "Most cut",
+                        hint: "Limit on how far loud scenes are turned down",
+                        range: 0.0..=36.0,
+                        suffix: " dB",
+                        decimals: 0,
+                        log: false,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.leveler_attack_s,
+                    Row {
+                        label: "Turn down in",
+                        hint: "How quickly a loud scene is turned down",
+                        range: 0.05..=2.0,
+                        suffix: " s",
+                        decimals: 2,
+                        log: true,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.leveler_release_s,
+                    Row {
+                        label: "Turn up in",
+                        hint: "How quickly a quiet scene is turned up",
+                        range: 0.2..=10.0,
+                        suffix: " s",
+                        decimals: 1,
+                        log: true,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.leveler_hold_s,
+                    Row {
+                        label: "Wait before turning up",
+                        hint: "Bridges the gaps between words",
+                        range: 0.0..=2.0,
+                        suffix: " s",
+                        decimals: 2,
+                        log: false,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.gate_lufs,
+                    Row {
+                        label: "Ignore below",
+                        hint: "Quieter than this counts as silence and is not turned up",
+                        range: -80.0..=-35.0,
+                        suffix: " LUFS",
+                        decimals: 0,
+                        log: false,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.comp_threshold_db,
+                    Row {
+                        label: "Compressor starts",
+                        hint: "How far above the loudness setting the compressor starts working",
+                        range: 0.0..=18.0,
+                        suffix: " dB",
+                        decimals: 0,
+                        log: false,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.comp_ratio,
+                    Row {
+                        label: "Compressor ratio",
+                        hint: "1 switches the compressor off",
+                        range: 1.0..=10.0,
+                        suffix: " : 1",
+                        decimals: 1,
+                        log: false,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.ceiling_db,
+                    Row {
+                        label: "Peak ceiling",
+                        hint: "Peaks never go above this",
+                        range: -12.0..=0.0,
+                        suffix: " dBFS",
+                        decimals: 1,
+                        log: false,
+                    },
+                );
+                changed |= row(
+                    ui,
+                    &mut p.lookahead_ms,
+                    Row {
+                        label: "Look-ahead",
+                        hint: "Lets the limiter act smoothly. This is the delay the processing adds",
+                        range: 0.0..=sounds_good_dsp::MAX_LOOKAHEAD_MS,
+                        suffix: " ms",
+                        decimals: 1,
+                        log: false,
+                    },
+                );
             });
         if changed {
             self.settings.params = p;
@@ -637,28 +680,26 @@ impl eframe::App for App {
         ui.ctx().request_repaint_after(SAMPLE_INTERVAL);
 
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.header(ui);
-                    ui.add_space(10.0);
-                    self.presets(ui);
-                    ui.add_space(12.0);
-                    self.graph(ui);
-                    ui.add_space(10.0);
-                    self.gain_meters(ui);
-                    ui.add_space(10.0);
-                    ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                self.header(ui);
+                ui.add_space(10.0);
+                self.presets(ui);
+                ui.add_space(12.0);
+                self.graph(ui);
+                ui.add_space(10.0);
+                self.gain_meters(ui);
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                self.main_controls(ui);
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new("Fine tuning").show(ui, |ui| self.advanced(ui));
+                egui::CollapsingHeader::new("Devices and routing").show(ui, |ui| self.routing(ui));
+                if let Some(error) = &self.save_error {
                     ui.add_space(6.0);
-                    self.main_controls(ui);
-                    ui.add_space(8.0);
-                    egui::CollapsingHeader::new("Fine tuning").show(ui, |ui| self.advanced(ui));
-                    egui::CollapsingHeader::new("Devices and routing").show(ui, |ui| self.routing(ui));
-                    if let Some(error) = &self.save_error {
-                        ui.add_space(6.0);
-                        ui.colored_label(ERROR_COLOR, format!("Could not save settings: {error}"));
-                    }
-                });
+                    ui.colored_label(ERROR_COLOR, format!("Could not save settings: {error}"));
+                }
+            });
         });
     }
 
@@ -760,11 +801,8 @@ fn centered_bar(ui: &mut egui::Ui, width: f32, value_db: f32, range_db: f32) {
         2.0,
         color,
     );
-    ui.painter().vline(
-        centre,
-        rect.y_range(),
-        Stroke::new(1.0, ui.visuals().weak_text_color()),
-    );
+    ui.painter()
+        .vline(centre, rect.y_range(), Stroke::new(1.0, ui.visuals().weak_text_color()));
 }
 
 /// Bar that grows from the right as gain is taken away.

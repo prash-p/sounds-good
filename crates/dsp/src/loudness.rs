@@ -187,10 +187,7 @@ pub fn analyze(samples: &[f32], channels: usize, sample_rate: f32) -> Report {
         }
     };
 
-    let max_momentary_lufs = momentary
-        .iter()
-        .copied()
-        .fold(0.0f64, f64::max);
+    let max_momentary_lufs = momentary.iter().copied().fold(0.0f64, f64::max);
 
     Report {
         integrated_lufs,

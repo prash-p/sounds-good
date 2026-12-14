@@ -156,8 +156,7 @@ impl Leveler {
 
         let level = power_to_lufs(self.det_power) as f32;
         if level >= self.gate_lufs {
-            let desired = (self.amount * (self.target_lufs - level))
-                .clamp(-self.max_cut_db, self.max_boost_db);
+            let desired = (self.amount * (self.target_lufs - level)).clamp(-self.max_cut_db, self.max_boost_db);
             if desired < self.gain_db {
                 self.gain_db += (desired - self.gain_db) * self.attack_coef;
                 self.hold_left = self.hold_ticks;

@@ -192,11 +192,7 @@ impl Limiter {
             for s in frame.iter() {
                 peak = peak.max(s.abs());
             }
-            let need = if peak > self.ceiling {
-                self.ceiling / peak
-            } else {
-                1.0
-            };
+            let need = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
 
             // Lowest gain needed by any frame in the delay line plus this
             // one. With delay D this covers frames n-D ..= n.

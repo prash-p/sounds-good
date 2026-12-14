@@ -248,8 +248,7 @@ impl PlaybackSide {
         }
 
         let buffered = if self.filling { 0.0 } else { self.fill_average };
-        let extra = (buffered + self.resampler.latency_frames() as f64) / in_rate
-            * self.cfg.out_rate as f64;
+        let extra = (buffered + self.resampler.latency_frames() as f64) / in_rate * self.cfg.out_rate as f64;
         self.audio.publish(&self.processor, extra as f32);
     }
 }
@@ -528,7 +527,11 @@ mod tests {
         sim.playback_on = true;
         sim.run(3.0);
         assert!(sim.dropouts() >= 1);
-        assert!((sim.buffered_ms() - before).abs() < 3.0, "{} vs {before}", sim.buffered_ms());
+        assert!(
+            (sim.buffered_ms() - before).abs() < 3.0,
+            "{} vs {before}",
+            sim.buffered_ms()
+        );
     }
 
     #[test]
@@ -547,7 +550,10 @@ mod tests {
             playback.render(&mut out);
         }
         let last = &out[out.len() - 2..];
-        assert!((last[0] - 0.25).abs() < 1e-4 && (last[1] + 0.75).abs() < 1e-4, "{last:?}");
+        assert!(
+            (last[0] - 0.25).abs() < 1e-4 && (last[1] + 0.75).abs() < 1e-4,
+            "{last:?}"
+        );
     }
 
     #[test]

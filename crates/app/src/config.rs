@@ -93,8 +93,7 @@ impl Settings {
 
     /// Where the settings file lives on this system.
     pub fn path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", "sounds-good")
-            .map(|d| d.config_dir().join("config.toml"))
+        directories::ProjectDirs::from("", "", "sounds-good").map(|d| d.config_dir().join("config.toml"))
     }
 
     /// Loads the settings, falling back to defaults if there is no file. A
@@ -172,8 +171,7 @@ mod tests {
 
     #[test]
     fn out_of_range_values_are_clamped() {
-        let s = Settings::parse("volume_db = 12.0\nsafety_ms = -1.0\n[params]\ncomp_ratio = 0.1\n")
-            .unwrap();
+        let s = Settings::parse("volume_db = 12.0\nsafety_ms = -1.0\n[params]\ncomp_ratio = 0.1\n").unwrap();
         assert_eq!(s.volume_db, 0.0);
         assert_eq!(s.safety_ms, 0.0);
         assert_eq!(s.params.comp_ratio, 1.0);

@@ -232,8 +232,16 @@ impl Processor {
         self.in_peak = in_peak.max(self.in_peak * fall);
         self.out_peak = out_peak.max(self.out_peak * fall);
         let active = self.mix > 0.0;
-        let comp = if active { self.compressor.gain_reduction_db() } else { 0.0 };
-        let lim = if active { lin_to_db(self.limiter.min_gain()) } else { 0.0 };
+        let comp = if active {
+            self.compressor.gain_reduction_db()
+        } else {
+            0.0
+        };
+        let lim = if active {
+            lin_to_db(self.limiter.min_gain())
+        } else {
+            0.0
+        };
         // Fall back towards zero, and land on it exactly.
         let settle = |held: f32, now: f32| {
             let v = now.min(held * fall);
@@ -340,7 +348,12 @@ mod tests {
                 last_range
             );
             assert!(after.sample_peak <= db_to_lin(-1.0) * 1.000_001);
-            println!("{:>6}: {:.1} LU -> {:.1} LU", preset.name(), before.range_lu, after.range_lu);
+            println!(
+                "{:>6}: {:.1} LU -> {:.1} LU",
+                preset.name(),
+                before.range_lu,
+                after.range_lu
+            );
             last_range = after.range_lu;
         }
         // Night mode leaves only a few LU.

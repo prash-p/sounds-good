@@ -400,7 +400,9 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
             }
         })
         .process(move |stream, _| {
-            let Some(mut buffer) = stream.dequeue_buffer() else { return };
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
             let datas = buffer.datas_mut();
             let Some(data) = datas.first_mut() else { return };
             let stride = SAMPLE_BYTES * CHANNELS;
@@ -471,10 +473,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
             // The stream is not processing while its format is negotiated,
             // so this lock is never contended with the audio thread.
             let mut rt = format_rt.lock().unwrap_or_else(|e| e.into_inner());
-            let rebuild = rt
-                .processor
-                .as_ref()
-                .is_none_or(|p| p.sample_rate() != rate as f32);
+            let rebuild = rt.processor.as_ref().is_none_or(|p| p.sample_rate() != rate as f32);
             if rebuild {
                 log::info!("virtual device running at {rate} Hz");
                 rt.processor = Some(Processor::new(rate as f32, CHANNELS));
@@ -537,7 +536,11 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
                 // See `SinkVolume`. Below -60 dB there is nothing worth
                 // restoring.
                 let system = process_volume.volume.get();
-                let system = if process_volume.muted.load(Relaxed) { 0.0 } else { system };
+                let system = if process_volume.muted.load(Relaxed) {
+                    0.0
+                } else {
+                    system
+                };
                 let undo = if system > 0.001 { 1.0 / system } else { 1.0 };
                 rt.pre.apply(block, CHANNELS, undo);
 
@@ -623,9 +626,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         let graph = conn.graph.borrow();
         if graph.made_default {
             if let Some(metadata) = &graph.metadata {
-                let value = previous_default
-                    .as_ref()
-                    .map(|name| format!("{{\"name\":\"{name}\"}}"));
+                let value = previous_default.as_ref().map(|name| format!("{{\"name\":\"{name}\"}}"));
                 metadata.set_property(
                     0,
                     KEY_CONFIGURED,
@@ -654,7 +655,10 @@ mod tests {
 
     #[test]
     fn default_metadata_json() {
-        assert_eq!(json_name(r#"{"name":"alsa_output.pci"}"#).as_deref(), Some("alsa_output.pci"));
+        assert_eq!(
+            json_name(r#"{"name":"alsa_output.pci"}"#).as_deref(),
+            Some("alsa_output.pci")
+        );
         assert_eq!(json_name(r#"{ "name" : "a b" }"#).as_deref(), Some("a b"));
         assert_eq!(json_name("{}"), None);
         assert_eq!(json_name(""), None);

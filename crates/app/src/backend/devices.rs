@@ -113,8 +113,7 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
     let devices = all_devices(host)?;
     let find = |wanted: &str| devices.iter().find(|(_, id, _)| id == wanted);
     let default_out = host.default_output_device().and_then(|d| id_of(&d));
-    let can_capture =
-        |d: &cpal::Device| d.supports_input() || (OUTPUTS_CAN_BE_CAPTURED && d.supports_output());
+    let can_capture = |d: &cpal::Device| d.supports_input() || (OUTPUTS_CAN_BE_CAPTURED && d.supports_output());
 
     let capture = match &settings.capture_device {
         Some(id) => find(id).ok_or_else(|| anyhow!("the capture device is not connected"))?,

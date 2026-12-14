@@ -62,7 +62,9 @@ pub fn write_wav(path: &Path, audio: &Audio) -> anyhow::Result<()> {
             }
         }
     }
-    writer.finalize().with_context(|| format!("writing {}", path.display()))?;
+    writer
+        .finalize()
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -138,7 +140,11 @@ mod tests {
 
     #[test]
     fn file_round_trip_levels_the_programme() {
-        for (bits, format) in [(16, hound::SampleFormat::Int), (24, hound::SampleFormat::Int), (32, hound::SampleFormat::Float)] {
+        for (bits, format) in [
+            (16, hound::SampleFormat::Int),
+            (24, hound::SampleFormat::Int),
+            (32, hound::SampleFormat::Float),
+        ] {
             let spec = hound::WavSpec {
                 channels: 2,
                 sample_rate: 44_100,
@@ -152,7 +158,11 @@ mod tests {
 
             let outcome = process_file(&input, &output, &Params::default()).unwrap();
             assert!(outcome.before.range_lu > 15.0, "{}", outcome.before.range_lu);
-            assert!(outcome.after.range_lu < outcome.before.range_lu / 2.0, "{}", outcome.after.range_lu);
+            assert!(
+                outcome.after.range_lu < outcome.before.range_lu / 2.0,
+                "{}",
+                outcome.after.range_lu
+            );
             assert!((outcome.seconds - 32.0).abs() < 0.01);
 
             let written = read_wav(&output).unwrap();

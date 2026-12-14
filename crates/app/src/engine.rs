@@ -76,10 +76,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(shared: Arc<Shared>) -> Self {
-        Self {
-            shared,
-            worker: None,
-        }
+        Self { shared, worker: None }
     }
 
     pub fn is_running(&self) -> bool {
@@ -118,10 +115,29 @@ impl Drop for Engine {
     }
 }
 
+/// A failure that trying again will not cure: the user has to do something
+/// first (grant a permission, say). The route is not restarted after one.
+#[derive(Debug)]
+pub struct NeedsUser(pub String);
+
+impl std::fmt::Display for NeedsUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsUser {}
+
 fn supervise(settings: Settings, shared: Arc<Shared>, stop: Arc<Stop>) {
+    supervise_with(|| backend::run(&settings, &shared, &stop), &shared, &stop, RETRY_DELAY);
+}
+
+/// Runs `run` until it ends without error or a stop is requested, starting
+/// it again after `retry_delay` whenever it fails for a reason that may pass.
+fn supervise_with(mut run: impl FnMut() -> anyhow::Result<()>, shared: &Shared, stop: &Stop, retry_delay: Duration) {
     loop {
         shared.set_status(Status::Starting);
-        let result = backend::run(&settings, &shared, &stop);
+        let result = run();
         stop.clear_wakers();
         shared.clear_stream();
         match result {
@@ -129,7 +145,13 @@ fn supervise(settings: Settings, shared: Arc<Shared>, stop: Arc<Stop>) {
             Err(e) => {
                 log::warn!("audio route failed: {e:#}");
                 shared.set_status(Status::Error(format!("{e:#}")));
-                if stop.wait(RETRY_DELAY) {
+                if e.downcast_ref::<NeedsUser>().is_some() {
+                    // Stay stopped, with the explanation up, until told
+                    // otherwise.
+                    while !stop.wait(Duration::from_secs(3600)) {}
+                    break;
+                }
+                if stop.wait(retry_delay) {
                     break;
                 }
             }
@@ -171,5 +193,48 @@ mod tests {
         });
         assert_eq!(called.load(Relaxed), 2);
         assert!(stop.wait(Duration::from_secs(30)));
+    }
+
+    fn supervised(
+        retry: Duration,
+        run: impl FnMut() -> anyhow::Result<()> + Send + 'static,
+    ) -> (Arc<Shared>, Arc<Stop>, JoinHandle<()>) {
+        let shared = Arc::new(Shared::new(&sounds_good_dsp::Params::default(), 0.0));
+        let stop = Arc::new(Stop::default());
+        let (s, st) = (shared.clone(), stop.clone());
+        let handle = std::thread::spawn(move || supervise_with(run, &s, &st, retry));
+        (shared, stop, handle)
+    }
+
+    #[test]
+    fn passing_failures_are_retried() {
+        let runs = Arc::new(AtomicU32::new(0));
+        let r = runs.clone();
+        let (shared, _stop, handle) = supervised(Duration::from_millis(5), move || {
+            if r.fetch_add(1, Relaxed) < 3 {
+                anyhow::bail!("device busy");
+            }
+            Ok(())
+        });
+        handle.join().unwrap();
+        assert_eq!(runs.load(Relaxed), 4);
+        // The last attempt ended cleanly, leaving its "starting" status.
+        assert_eq!(shared.status(), Status::Starting);
+    }
+
+    #[test]
+    fn failures_that_need_the_user_are_not_retried() {
+        let runs = Arc::new(AtomicU32::new(0));
+        let r = runs.clone();
+        let (shared, stop, handle) = supervised(Duration::from_millis(5), move || {
+            r.fetch_add(1, Relaxed);
+            Err(NeedsUser("allow it in the settings".into()).into())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(runs.load(Relaxed), 1);
+        assert_eq!(shared.status(), Status::Error("allow it in the settings".into()));
+        stop.request();
+        handle.join().unwrap();
+        assert_eq!(runs.load(Relaxed), 1);
     }
 }
