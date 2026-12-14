@@ -22,10 +22,16 @@ if [ -z "$CABLE" ]; then
     exit 0
 fi
 echo "virtual cable: $CABLE"
+NAME=$("$BIN" devices 2>/dev/null | awk '
+    /capture from:/ { exit }
+    index($0, "VB-Audio Virtual Cable") && index($0, "(system default)") { sub(/^ */, ""); sub(/ \(VB-Audio.*$/, ""); print; exit }')
+echo "its name: $NAME"
 
 FAILED=0
 for cycle in 0 480 240; do
     echo "== cycle $cycle"
-    tests/e2e/loop-delay.sh "$CABLE" "$CABLE" "CABLE Output" "$cycle" || FAILED=1
+    # Recorded in loopback from the cable's playback end: a recording device
+    # would need the microphone permission, which a CI machine does not give.
+    tests/e2e/loop-delay.sh "$CABLE" "$CABLE" "$NAME (VB-Audio" "$cycle" || FAILED=1
 done
 exit $FAILED

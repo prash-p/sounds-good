@@ -61,6 +61,10 @@ fn main() -> anyhow::Result<()> {
         config.buffer_size = cpal::BufferSize::Fixed(buffer);
     }
 
+    // Twice the length of the sound is ample; a device that never asks for
+    // any must not keep a test waiting for ever.
+    let length = Duration::from_secs_f64(samples.len() as f64 / channels as f64 / rate as f64);
+    let deadline = std::time::Instant::now() + length * 2 + Duration::from_secs(5);
     let finished = Arc::new(AtomicBool::new(false));
     let done = finished.clone();
     let mut position = 0;
@@ -83,6 +87,9 @@ fn main() -> anyhow::Result<()> {
     stream.play().map_err(|e| anyhow!("{e}"))?;
     eprintln!("playing {source} at {rate} Hz, {channels} channels, {buffer} frames per cycle");
     while !finished.load(Relaxed) {
+        if std::time::Instant::now() > deadline {
+            bail!("the device did not take the sound in time");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())

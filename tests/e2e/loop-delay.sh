@@ -23,20 +23,36 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 PYTHON=python3; "$PYTHON" -c "" 2>/dev/null || PYTHON=python
 
+# The program stops by itself, so that no signal has to reach it (which is a
+# different thing on every system), and nothing here waits without a limit.
 SOUNDS_GOOD_ALLOW_FEEDBACK=1 RUST_LOG=info "$BIN" run --route devices --capture "$CAPTURE" --output "$OUTPUT" \
-    --bypass --volume -12 --buffer-frames "$BUFFER" > "$WORK/app.log" 2>&1 &
+    --bypass --volume -12 --buffer-frames "$BUFFER" --duration 15 > "$WORK/app.log" 2>&1 &
 APP=$!
 sleep 3
 "$REC" "$RECORD_FROM" 9 "$WORK/loop.wav" &
 RECORDER=$!
 sleep 1
-"$PLAY" clicks:1000:7 0
-wait $RECORDER
-kill -INT $APP 2>/dev/null; sleep 1; kill $APP 2>/dev/null
+"$PLAY" clicks:1000:7 0 || echo "the player failed"
+wait $RECORDER || echo "the recorder failed"
+
+STOPPED=no
+for _ in $(seq 20); do
+    if ! kill -0 $APP 2>/dev/null; then STOPPED=yes; break; fi
+    sleep 1
+done
+if [ $STOPPED = no ]; then
+    kill -9 $APP 2>/dev/null
+    [ -n "$EXE" ] && taskkill //F //IM "sounds-good$EXE" > /dev/null 2>&1
+fi
 wait $APP 2>/dev/null
 
 grep -v "^in " "$WORK/app.log"
 grep "^in " "$WORK/app.log" | tail -n 2
+if [ $STOPPED = no ] || ! grep -q "^stopped" "$WORK/app.log"; then
+    echo "FAIL: Sounds Good did not stop by itself"
+    exit 1
+fi
+[ -f "$WORK/loop.wav" ] || { echo "FAIL: nothing was recorded"; exit 1; }
 
 "$PYTHON" - "$WORK/loop.wav" <<'PY'
 import array, math, sys, wave

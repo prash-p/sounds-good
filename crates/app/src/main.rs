@@ -83,6 +83,9 @@ struct RunArgs {
     /// Do not print the live meter line
     #[arg(long)]
     quiet: bool,
+    /// Stop by itself after this many seconds [default: run until Ctrl-C]
+    #[arg(long, value_name = "SECONDS")]
+    duration: Option<f32>,
 }
 
 fn parse_preset(name: &str) -> anyhow::Result<Preset> {
@@ -247,6 +250,9 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
     .context("installing the Ctrl-C handler")?;
 
     engine.start(settings);
+    let deadline = args
+        .duration
+        .map(|s| std::time::Instant::now() + Duration::from_secs_f32(s.max(0.0)));
     let mut last_status = Status::Stopped;
     let live = std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut ticks = 0u32;
@@ -254,6 +260,9 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
         match quit_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
         }
         let status = shared.status();
         if status != last_status {
@@ -293,5 +302,6 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
         shared.dropouts.load(Relaxed)
     );
     engine.stop();
+    eprintln!("stopped");
     Ok(())
 }

@@ -2,6 +2,10 @@
 //!
 //! Used by the end-to-end tests to capture what reaches a loopback device.
 //!
+//! On Windows the name may also be that of an output device, which is then
+//! recorded in loopback: what it plays, without needing permission to use a
+//! microphone.
+//!
 //! Usage: record DEVICE-NAME-PART SECONDS OUT.wav
 
 use std::sync::{Arc, Mutex};
@@ -19,18 +23,28 @@ fn main() -> anyhow::Result<()> {
 
     let host = cpal::default_host();
     let name_of = |d: &cpal::Device| d.description().map(|x| x.name().to_string()).unwrap_or_default();
-    let device = host
+    let matching: Vec<cpal::Device> = host
         .devices()?
-        .find(|d| d.supports_input() && name_of(d).to_lowercase().contains(&wanted.to_lowercase()))
+        .filter(|d| name_of(d).to_lowercase().contains(&wanted.to_lowercase()))
+        .collect();
+    let device = matching
+        .iter()
+        .find(|d| d.supports_input())
+        .or_else(|| matching.first().filter(|_| cfg!(windows)))
         .ok_or_else(|| anyhow!("no input device matching \"{wanted}\""))?;
-    let supported = device.default_input_config().map_err(|e| anyhow!("{e}"))?;
+    let supported = if device.supports_input() {
+        device.default_input_config()
+    } else {
+        device.default_output_config()
+    }
+    .map_err(|e| anyhow!("{e}"))?;
     if supported.sample_format() != cpal::SampleFormat::F32 {
         bail!("device does not deliver 32-bit float samples");
     }
     let config = supported.config();
     eprintln!(
         "recording \"{}\": {} Hz, {} channels, {seconds} s",
-        name_of(&device),
+        name_of(device),
         config.sample_rate,
         config.channels
     );
