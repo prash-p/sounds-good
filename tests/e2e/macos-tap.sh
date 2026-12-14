@@ -179,14 +179,19 @@ measure() { # measure LABEL PLAYER-COMMAND TAP-KIND OUR-CYCLE
 }
 measure "afplay"                         "afplay $WORK/clicks.wav"     device 256
 DEFAULT_DELAY=$LAST_DELAY
-measure "afplay"                         "afplay $WORK/clicks.wav"     global 256
-measure "low-latency player, 512 frames" "$PLAY $WORK/clicks.wav 512"  device 256
+# The delay differs from start to start, so the same again, twice.
+measure "afplay"                         "afplay $WORK/clicks.wav"     device 256
+measure "afplay"                         "afplay $WORK/clicks.wav"     device 256
 measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  device 256
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  device 128
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  device 64
 measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  device 64
 
 echo "== for comparison: the route between two devices, through the loopback driver"
 # Not a verdict on the tap; it shows what the driver-based route costs here.
-LOOP_ID=$("$BIN" devices 2>/dev/null | awk -v want="$LOOPBACK" 'index($0, want) { hit = 1; next }
+LOOP_ID=$("$BIN" devices 2>/dev/null | awk -v want="$LOOPBACK" '
+    /^Between two devices/ { ours = 1 }
+    ours && index($0, want) { hit = 1; next }
     hit && /id:/ { sub(/^ *id: */, ""); print; exit }')
 echo "loopback device id: ${LOOP_ID:-not found}"
 if [ -n "$LOOP_ID" ]; then

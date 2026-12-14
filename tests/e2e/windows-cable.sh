@@ -11,7 +11,11 @@ set -uo pipefail
 
 BIN=target/release/sounds-good.exe
 "$BIN" devices
-CABLE=$("$BIN" devices 2>/dev/null | awk 'index($0, "CABLE Input") { hit = 1; next }
+# The cable's playback end is the default output. Its name differs between
+# driver versions ("CABLE Input", "Speakers"); the driver's name does not.
+CABLE=$("$BIN" devices 2>/dev/null | awk '
+    /capture from:/ { exit }
+    index($0, "VB-Audio Virtual Cable") && index($0, "(system default)") { hit = 1; next }
     hit && /id:/ { sub(/^ *id: */, ""); sub(/\r$/, ""); print; exit }')
 if [ -z "$CABLE" ]; then
     echo "::warning::no virtual cable on this machine; the Windows audio path was not exercised"

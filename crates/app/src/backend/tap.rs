@@ -11,9 +11,16 @@
 //!    processes it and writes the result to the device.
 //!
 //! Capture and playback therefore run on one clock, in one callback, with no
-//! buffer in between; the system default output does not change and nothing
-//! is installed. When we stop (or die) the tap is no longer read and the
-//! programs play directly again.
+//! buffer of ours in between; the system default output does not change and
+//! nothing is installed. When we stop (or die) the tap is no longer read and
+//! the programs play directly again.
+//!
+//! The tap itself is not free, though: Core Audio hands its sound over late
+//! and plays the aggregate's output late (it reports 1024 frames of safety
+//! offset each way, whatever the device). Measured on a CI Mac the sound
+//! arrives 60 to 100 ms later than without us, varying from start to start,
+//! and neither the size of our cycle, a global tap, nor reading the tap and
+//! playing on the device in separate callbacks changes that by much.
 //!
 //! The same construction is used by other pass-through tools; see the
 //! README for references. All calls are to the public Core Audio HAL API.
