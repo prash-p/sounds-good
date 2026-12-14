@@ -3,10 +3,11 @@
 //! This works wherever the system offers a device that carries what the
 //! applications play:
 //!
-//! * **Windows** – any output device can be captured in loopback. Point the
-//!   system at a spare output (a virtual cable such as VB-CABLE, or an unused
-//!   HDMI/monitor output), capture that, and play on the real speakers.
-//! * **macOS before 14.2** – a virtual device such as BlackHole.
+//! * **Windows** – a virtual cable such as VB-CABLE: point the system at its
+//!   playback end, capture its recording end, and play on the real speakers.
+//!   An output device can also be captured in loopback, without a cable.
+//! * **macOS** – a loopback device such as BlackHole, as the faster
+//!   alternative to the tap.
 //! * **Linux without PipeWire** – a monitor source.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -318,10 +319,28 @@ fn build_playback(
     stream.map_err(|e| anyhow!("{e}"))
 }
 
-pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyhow::Result<()> {
-    let host = cpal::default_host();
-    let chosen = choose(&host, settings)?;
+/// The cycle asked for when the settings leave it open: 256 frames at 44.1
+/// and 48 kHz, in proportion above. Measured on Linux and macOS this halves
+/// the delay of the route compared with what the devices choose themselves
+/// (about 26-30 ms instead of 44-53 ms) without dropouts; on Windows the
+/// system keeps its own 10 ms period whatever is asked.
+fn automatic_frames(rate: u32) -> u32 {
+    256 * (rate / 44_100).max(1)
+}
 
+struct Streams {
+    capture: cpal::Stream,
+    playback: cpal::Stream,
+    in_rate: u32,
+    in_channels: usize,
+    out_rate: u32,
+    out_channels: usize,
+    failure: Arc<Failure>,
+}
+
+/// Opens both devices with `frames` per cycle (0: whatever they prefer) and
+/// a fresh bridge between them.
+fn open(chosen: &Chosen, settings: &Settings, frames: Option<u32>, shared: &Arc<Shared>) -> anyhow::Result<Streams> {
     // A device that is an output on our side is captured in loopback and
     // reports its format as an output format.
     let capture_supported = if chosen.capture.supports_input() {
@@ -335,8 +354,14 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         .default_output_config()
         .map_err(|e| anyhow!("\"{}\": {e}", chosen.output_name))?;
 
-    let capture_config = stream_config(&capture_supported, settings.buffer_frames);
-    let output_config = stream_config(&output_supported, settings.buffer_frames);
+    let capture_config = stream_config(
+        &capture_supported,
+        frames.unwrap_or_else(|| automatic_frames(capture_supported.sample_rate())),
+    );
+    let output_config = stream_config(
+        &output_supported,
+        frames.unwrap_or_else(|| automatic_frames(output_supported.sample_rate())),
+    );
     let in_channels = capture_config.channels as usize;
     let out_channels = output_config.channels as usize;
     if in_channels == 0 || in_channels > sounds_good_dsp::MAX_CHANNELS || out_channels == 0 {
@@ -371,6 +396,39 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         failure.callback("capture", shared.clone()),
     )
     .with_context(|| format!("opening \"{}\" for capture", chosen.capture_name))?;
+    Ok(Streams {
+        capture,
+        playback,
+        in_rate: capture_config.sample_rate,
+        in_channels,
+        out_rate: output_config.sample_rate,
+        out_channels,
+        failure,
+    })
+}
+
+pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyhow::Result<()> {
+    let host = cpal::default_host();
+    let chosen = choose(&host, settings)?;
+
+    // A cycle the user asked for is taken as it is. Left open, a short one
+    // is tried first and the devices' own choice if they will not have it.
+    let streams = match settings.buffer_frames {
+        0 => open(&chosen, settings, None, shared).or_else(|refused| {
+            log::info!("the devices did not take a short cycle ({refused:#}); using their own");
+            open(&chosen, settings, Some(0), shared)
+        })?,
+        frames => open(&chosen, settings, Some(frames), shared)?,
+    };
+    let Streams {
+        capture,
+        playback,
+        in_rate,
+        in_channels,
+        out_rate,
+        out_channels,
+        failure,
+    } = streams;
 
     playback.play().map_err(|e| anyhow!("starting playback: {e}"))?;
     capture.play().map_err(|e| anyhow!("starting capture: {e}"))?;
@@ -378,9 +436,9 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
     log::info!(
         "routing \"{}\" ({} Hz, {in_channels} ch) -> \"{}\" ({} Hz, {out_channels} ch)",
         chosen.capture_name,
-        capture_config.sample_rate,
+        in_rate,
         chosen.output_name,
-        output_config.sample_rate
+        out_rate
     );
     shared.latency_exact.store(false, Relaxed);
     shared.set_status(Status::Running(format!(

@@ -70,8 +70,8 @@ target/release/examples/transit.exe "CABLE Output" || echo "(could not be measur
 FAILED=0
 ran=0
 loop() { # loop CAPTURE-ID RECORD-FROM
-    for cycle in 0 480 240; do
-        echo "-- cycle $cycle"
+    for cycle in 0 480; do
+        echo "-- cycle $cycle (0: the program's own choice)"
         tests/e2e/loop-delay.sh "$1" "$PLAYBACK_ID" "$2" "$cycle" || FAILED=1
         ran=1
     done
@@ -83,6 +83,10 @@ fi
 if [ "$RECORDING_PEAK" -gt 1000 ] && [ -n "$RECORDING_ID" ]; then
     echo "== the route, capturing the recording end"
     loop "$RECORDING_ID" "CABLE Output"
+    echo "== the route, with the choice of what to capture left to the program"
+    tests/e2e/loop-delay.sh auto "$PLAYBACK_ID" "CABLE Output" 0 | tee "$WORK/auto.log" || FAILED=1
+    grep -q "Capturing CABLE Output" "$WORK/auto.log" \
+        || { echo "FAIL: it did not choose the cable's recording end"; FAILED=1; }
 fi
 if [ $ran = 0 ]; then
     echo "::warning::sound played on the cable cannot be recorded on this machine in any way," \

@@ -22,6 +22,8 @@
     <string>14.2</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Sounds Good listens to the loopback device you chose (such as BlackHole) to even out the volume of what your Mac plays. It does not use a microphone by itself.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Sounds Good evens out the volume of what your Mac plays. To do that it has to read the sound of other apps.</string>
 </dict>

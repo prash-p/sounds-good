@@ -319,6 +319,11 @@ fn transport(device: AudioObjectID) -> u32 {
     .unwrap_or(0)
 }
 
+/// Name of the device the system plays on by default.
+pub fn default_output_name() -> Option<String> {
+    get_string(default_output()?, kAudioObjectPropertyName)
+}
+
 fn default_output() -> Option<AudioObjectID> {
     // SAFETY: the property is an object id.
     unsafe {
@@ -694,21 +699,14 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     );
     let excluded = NSArray::from_retained_slice(&[NSNumber::new_u32(me)]);
     let device_uid = NSString::from_str(&device.uid);
-    // For measurements only: a tap of everything on every device, mixed to
-    // stereo, instead of the tap of the one device's stream.
-    let global = std::env::var("SOUNDS_GOOD_TAP_KIND").is_ok_and(|v| v == "global");
     // SAFETY: plain Objective-C calls with valid arguments.
     let description = unsafe {
-        let d = if global {
-            CATapDescription::initStereoGlobalTapButExcludeProcesses(CATapDescription::alloc(), &excluded)
-        } else {
-            CATapDescription::initExcludingProcesses_andDeviceUID_withStream(
-                CATapDescription::alloc(),
-                &excluded,
-                &device_uid,
-                0,
-            )
-        };
+        let d = CATapDescription::initExcludingProcesses_andDeviceUID_withStream(
+            CATapDescription::alloc(),
+            &excluded,
+            &device_uid,
+            0,
+        );
         d.setName(&NSString::from_str("Sounds Good"));
         d.setPrivate(true);
         d.setMuteBehavior(CATapMuteBehavior::MutedWhenTapped);

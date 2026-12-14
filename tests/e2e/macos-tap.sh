@@ -166,26 +166,23 @@ sys.exit(0 if ok else 1)
 PY
 
 echo "== clicks: how much later do they arrive?"
-printf '%-32s %-8s %-6s %s\n' "player" "tap" "cycle" "added delay (samples at 48 kHz)"
-measure() { # measure LABEL PLAYER-COMMAND TAP-KIND OUR-CYCLE
+printf '%-32s %-6s %s\n' "player" "cycle" "added delay (samples at 48 kHz)"
+measure() { # measure LABEL PLAYER-COMMAND OUR-CYCLE
     local name="clicks-$RANDOM"
-    SOUNDS_GOOD_TAP_KIND=$3 pass "$name" "$2" --bypass --quiet --buffer-frames "$4"
+    pass "$name" "$2" --bypass --quiet --buffer-frames "$3"
     local delay
     delay=$(delay_of "$name")
-    printf '%-32s %-8s %-6s %s\n' "$1" "$3" "$4" "$delay"
-    grep -h "cycle .* frames\|Core Audio reports\|^stopping\|^error\|WARN" "$WORK/$name.log" \
+    printf '%-32s %-6s %s\n' "$1" "$3" "$delay"
+    grep -h "Core Audio reports\|^stopping\|^error\|WARN" "$WORK/$name.log" \
         | sed 's/^.*tap\] //; s/^/    /' || true
     LAST_DELAY=$delay
 }
-measure "afplay"                         "afplay $WORK/clicks.wav"     device 256
+measure "afplay"                         "afplay $WORK/clicks.wav"     256
 DEFAULT_DELAY=$LAST_DELAY
-# The delay differs from start to start, so the same again, twice.
-measure "afplay"                         "afplay $WORK/clicks.wav"     device 256
-measure "afplay"                         "afplay $WORK/clicks.wav"     device 256
-measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  device 256
-measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  device 128
-measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  device 64
-measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  device 64
+# The delay differs from start to start, so the same again.
+measure "afplay"                         "afplay $WORK/clicks.wav"     256
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  256
+measure "low-latency player, 256 frames" "$PLAY $WORK/clicks.wav 256"  64
 
 echo "== for comparison: the route between two devices, through the loopback driver"
 # Not a verdict on the tap; it shows what the driver-based route costs here.
@@ -195,8 +192,8 @@ LOOP_ID=$("$BIN" devices 2>/dev/null | awk -v want="$LOOPBACK" '
     hit && /id:/ { sub(/^ *id: */, ""); print; exit }')
 echo "loopback device id: ${LOOP_ID:-not found}"
 if [ -n "$LOOP_ID" ]; then
-    for cycle in 0 256 128; do
-        echo "-- cycle $cycle"
+    for cycle in 0 128; do
+        echo "-- cycle $cycle (0: the program's own choice)"
         tests/e2e/loop-delay.sh "$LOOP_ID" "$LOOP_ID" "BlackHole" "$cycle" \
             || echo "::warning::the loop measurement with cycle $cycle did not succeed"
     done

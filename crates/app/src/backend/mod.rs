@@ -7,7 +7,13 @@
 //! | `Devices`  | everywhere   | capture from one device, play on another       |
 //!
 //! The first two run capture and playback in one callback on one clock and
-//! add no buffering at all. `Devices` goes through [`crate::bridge`].
+//! add no buffering of their own. `Devices` goes through [`crate::bridge`].
+//!
+//! What each costs in delay was measured; see the README. In short:
+//! `PipeWire` adds the 1.5 ms look-ahead and nothing else, `Devices` about
+//! 26-30 ms on Linux and macOS, and the macOS tap, although nothing of ours
+//! buffers in it, 60-100 ms, because Core Audio hands a tap's sound over
+//! late.
 
 use std::sync::Arc;
 
@@ -62,9 +68,41 @@ pub fn available_routes() -> Vec<Route> {
 /// Replaces [`Route::Auto`] by the best concrete route here.
 pub fn resolve(route: Route) -> Route {
     match route {
-        Route::Auto => available_routes()[0],
+        Route::Auto => automatic(),
         other => other,
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn automatic() -> Route {
+    available_routes()[0]
+}
+
+/// On macOS the tap needs nothing installed, so it is the choice for
+/// everyone who has not set anything up. Someone who made a loopback device
+/// (BlackHole) the system output has prepared the faster route between two
+/// devices, and a tap on a device nobody listens to would be of no use.
+#[cfg(target_os = "macos")]
+fn automatic() -> Route {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    // Asked for on every frame of the window; looked up once a second.
+    static LAST: Mutex<Option<(Instant, Route)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, route)) = *last {
+        if at.elapsed() < Duration::from_secs(1) {
+            return route;
+        }
+    }
+    let plays_into_loopback = tap::default_output_name().is_some_and(|name| looks_virtual(&name));
+    let route = if tap::is_supported() && !plays_into_loopback {
+        Route::Tap
+    } else {
+        Route::Devices
+    };
+    *last = Some((Instant::now(), route));
+    route
 }
 
 /// Lists the devices relevant to a route.

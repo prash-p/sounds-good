@@ -9,7 +9,8 @@
 # with a monitor) as the default output.
 #
 # Usage: tests/e2e/loop-delay.sh CAPTURE-ID OUTPUT-ID RECORD-FROM [BUFFER-FRAMES]
-#   CAPTURE-ID, OUTPUT-ID  device ids from `sounds-good devices`
+#   CAPTURE-ID, OUTPUT-ID  device ids from `sounds-good devices`; "auto" as
+#                          CAPTURE-ID leaves that choice to the program
 #   RECORD-FROM            part of the name of the input device that hears the output
 #   BUFFER-FRAMES          frames per cycle to ask for (default 0: the devices' own)
 set -uo pipefail
@@ -25,7 +26,8 @@ PYTHON=python3; "$PYTHON" -c "" 2>/dev/null || PYTHON=python
 
 # The program stops by itself, so that no signal has to reach it (which is a
 # different thing on every system), and nothing here waits without a limit.
-SOUNDS_GOOD_ALLOW_FEEDBACK=1 RUST_LOG=info "$BIN" run --route devices --capture "$CAPTURE" --output "$OUTPUT" \
+CAPTURE_ARGS=(--capture "$CAPTURE"); [ "$CAPTURE" = auto ] && CAPTURE_ARGS=()
+SOUNDS_GOOD_ALLOW_FEEDBACK=1 RUST_LOG=info "$BIN" run --route devices "${CAPTURE_ARGS[@]}" --output "$OUTPUT" \
     --bypass --volume -12 --buffer-frames "$BUFFER" --duration 15 > "$WORK/app.log" 2>&1 &
 APP=$!
 sleep 3
