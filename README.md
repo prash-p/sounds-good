@@ -80,9 +80,10 @@ time on one core of an ordinary machine, which is 0.2 % of one core while playin
 
 ## Getting it
 
-CI builds the program for all three systems; the builds are attached to the runs on the
-repository's *Actions* tab (`sounds-good-linux-x86_64`, `sounds-good-windows-x86_64` and, on the
-runs that include the macOS job, `sounds-good-macos-arm64`).
+Ready-made builds are on the [Releases](https://github.com/prash-p/sounds-good/releases) page:
+Linux (x86-64 and ARM64), Windows (x86-64) and macOS 14.2 or later (one app for Apple silicon and
+Intel). Every push to `main` is also built by CI; those builds are attached to the runs on the
+*Actions* tab.
 
 To build it yourself you need [Rust](https://rustup.rs) 1.85 or later:
 
@@ -130,7 +131,7 @@ audio is being captured; nothing is recorded or leaves the program.
 The volume keys now act on BlackHole rather than on your speakers, so use the *Volume* slider in
 the window. To go back, make your speakers the output again.
 
-A copy of the app downloaded from the Actions tab is not signed with an Apple developer
+A downloaded copy of the app is not signed with an Apple developer
 certificate, so the first time it has to be opened with right-click › *Open*.
 
 ### Windows
@@ -271,11 +272,9 @@ tests/e2e/windows-cable.sh        # Windows with VB-CABLE as the default output,
 tests/e2e/loop-delay.sh           # the delay of the two-device route, on any system
 ```
 
-CI (`.github/workflows/ci.yml`) runs all of this. A minute on a hosted Mac is billed as ten and
-one on Windows as two, which adds up quickly on a private repository, so the macOS job only runs
-when something it alone can check has changed (the tap, the bundle, its test) or when started by
-hand, and `[skip macos]` in a commit message leaves it out. The Linux job lints the Windows and
-macOS builds on every push.
+CI (`.github/workflows/ci.yml`) runs all of this on every push. Pushing a tag such as `v0.1.0`
+runs `.github/workflows/release.yml`, which builds every download and publishes them as a release
+of that name with `.github/release-notes.md` as its text.
 
 ## Licence
 

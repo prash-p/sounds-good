@@ -1,0 +1,117 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds the program for every system and
+# publishes the builds as a GitHub release of that name. Started by hand, it
+# builds the same files without publishing them.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Ubuntu, so that the program also runs on
+          # distributions with an older C library.
+          - { name: Linux x86-64, runner: ubuntu-22.04, kind: linux, arch: x86_64 }
+          - { name: Linux ARM64, runner: ubuntu-22.04-arm, kind: linux, arch: aarch64 }
+          - { name: Windows x86-64, runner: windows-latest, kind: windows, arch: x86_64 }
+          - { name: macOS universal, runner: macos-15, kind: macos, arch: universal }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Name of the files
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION=${GITHUB_REF_NAME}
+          else
+            VERSION=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-$(git rev-parse --short HEAD)
+          fi
+          echo "STEM=sounds-good-$VERSION-${{ matrix.kind }}-${{ matrix.arch }}" >> "$GITHUB_ENV"
+
+      - name: Build (Linux)
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev libasound2-dev libclang-dev pkg-config
+          cargo build --release --locked
+          mkdir "$STEM"
+          cp target/release/sounds-good README.md LICENSE "$STEM/"
+          tar -czf "$STEM.tar.gz" "$STEM"
+          echo "FILE=$STEM.tar.gz" >> "$GITHUB_ENV"
+          ./target/release/sounds-good --version
+
+      - name: Build (Windows)
+        if: matrix.kind == 'windows'
+        shell: bash
+        run: |
+          cargo build --release --locked
+          mkdir "$STEM"
+          cp target/release/sounds-good.exe README.md LICENSE "$STEM/"
+          7z a -tzip "$STEM.zip" "$STEM" > /dev/null
+          echo "FILE=$STEM.zip" >> "$GITHUB_ENV"
+          ./target/release/sounds-good.exe --version
+
+      - name: Build (macOS)
+        if: matrix.kind == 'macos'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create -output target/universal/sounds-good \
+            target/aarch64-apple-darwin/release/sounds-good \
+            target/x86_64-apple-darwin/release/sounds-good
+          lipo -info target/universal/sounds-good
+          BINARY=target/universal/sounds-good scripts/bundle-macos.sh target/universal
+          mkdir "$STEM"
+          ditto "target/universal/Sounds Good.app" "$STEM/Sounds Good.app"
+          cp README.md LICENSE "$STEM/"
+          ditto -c -k --keepParent "$STEM" "$STEM.zip"
+          echo "FILE=$STEM.zip" >> "$GITHUB_ENV"
+          "target/universal/Sounds Good.app/Contents/MacOS/sounds-good" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.STEM }}
+          path: ${{ env.FILE }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * | tee SHA256SUMS.txt
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Sounds Good ${GITHUB_REF_NAME#v}" \
+            --notes-file .github/release-notes.md \
+            --verify-tag

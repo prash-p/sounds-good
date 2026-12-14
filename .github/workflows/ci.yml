@@ -93,40 +93,8 @@ jobs:
           path: target/release/sounds-good.exe
           if-no-files-found: error
 
-  # A minute on a macOS runner is billed as ten, so that job only runs when
-  # something it alone can check has changed, or when started by hand.
-  changes:
-    name: What changed
-    runs-on: ubuntu-24.04
-    outputs:
-      macos: ${{ steps.filter.outputs.macos }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            macos:
-              - crates/app/src/backend/tap.rs
-              - crates/app/src/backend/buffers.rs
-              - crates/app/src/backend/devices.rs
-              - crates/app/build.rs
-              - crates/app/Cargo.toml
-              - crates/app/examples/**
-              - Cargo.lock
-              - packaging/macos/**
-              - scripts/bundle-macos.sh
-              - tests/e2e/macos-tap.sh
-              - tests/e2e/loop-delay.sh
-              - .github/workflows/ci.yml
-
   macos:
     name: macOS
-    needs: changes
-    # "[skip macos]" in a commit message leaves it out for that push.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (needs.changes.outputs.macos == 'true' && !contains(github.event.head_commit.message, '[skip macos]'))
     runs-on: macos-15
     timeout-minutes: 30
     steps:
