@@ -24,10 +24,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The oldest supported Ubuntu, so that the program also runs on
-          # distributions with an older C library.
-          - { name: Linux x86-64, runner: ubuntu-22.04, kind: linux, arch: x86_64 }
-          - { name: Linux ARM64, runner: ubuntu-22.04-arm, kind: linux, arch: aarch64 }
+          # Ubuntu 22.04 would make the build run on older systems too, but
+          # its PipeWire (0.3.48) is too old for the PipeWire bindings.
+          - { name: Linux x86-64, runner: ubuntu-24.04, kind: linux, arch: x86_64 }
+          - { name: Linux ARM64, runner: ubuntu-24.04-arm, kind: linux, arch: aarch64 }
           - { name: Windows x86-64, runner: windows-latest, kind: windows, arch: x86_64 }
           - { name: macOS universal, runner: macos-15, kind: macos, arch: universal }
     steps:

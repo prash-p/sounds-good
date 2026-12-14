@@ -5,7 +5,7 @@ come down. See the [README](https://github.com/prash-p/sounds-good#readme) for t
 
 | System | File | Then |
 |---|---|---|
-| Linux, x86-64 | `sounds-good-…-linux-x86_64.tar.gz` | Unpack, run `./sounds-good`. Needs PipeWire (every current desktop distribution). |
+| Linux, x86-64 | `sounds-good-…-linux-x86_64.tar.gz` | Unpack, run `./sounds-good`. Needs PipeWire and a distribution from 2024 or later (Ubuntu 24.04, Fedora 40, Debian 13 or newer). |
 | Linux, ARM64 | `sounds-good-…-linux-aarch64.tar.gz` | The same. |
 | Windows, x86-64 | `sounds-good-…-windows-x86_64.zip` | Install [VB-CABLE](https://vb-audio.com/Cable/), make *CABLE Input* the default output, run `sounds-good.exe`. |
 | macOS 14.2+, Apple silicon and Intel | `sounds-good-…-macos-universal.zip` | Unpack, right-click *Sounds Good* › *Open* the first time (the app is not signed with an Apple developer certificate), allow the system audio permission. |

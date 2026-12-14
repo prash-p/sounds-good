@@ -81,8 +81,8 @@ time on one core of an ordinary machine, which is 0.2 % of one core while playin
 ## Getting it
 
 Ready-made builds are on the [Releases](https://github.com/prash-p/sounds-good/releases) page:
-Linux (x86-64 and ARM64), Windows (x86-64) and macOS 14.2 or later (one app for Apple silicon and
-Intel). Every push to `main` is also built by CI; those builds are attached to the runs on the
+Linux (x86-64 and ARM64; Ubuntu 24.04, Fedora 40, Debian 13 or newer), Windows (x86-64) and
+macOS 14.2 or later (one app for Apple silicon and Intel). Every push to `main` is also built by CI; those builds are attached to the runs on the
 *Actions* tab.
 
 To build it yourself you need [Rust](https://rustup.rs) 1.85 or later:
