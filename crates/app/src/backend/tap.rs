@@ -612,6 +612,11 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     // 1. The tap: everything played on the device's first stream by anyone
     //    but us, silenced at the device for as long as we are reading it.
     let me = own_process_object()?;
+    log::debug!(
+        "output \"{}\" ({}), {device_rate} Hz, {hardware_inputs} input streams; own process object {me}",
+        device.name,
+        device.uid
+    );
     let excluded = NSArray::from_retained_slice(&[NSNumber::new_u32(me)]);
     let device_uid = NSString::from_str(&device.uid);
     // SAFETY: plain Objective-C calls with valid arguments.
@@ -630,6 +635,7 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     // SAFETY: valid description and out-pointer.
     let status = unsafe { AudioHardwareCreateProcessTap(Some(&description), &mut session.tap) };
     check(status, "creating the audio tap")?;
+    log::debug!("tap {} created", session.tap);
     // SAFETY: plain Objective-C getters.
     let tap_uid = unsafe { description.UUID().UUIDString() };
 
@@ -638,6 +644,12 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         unsafe { get(session.tap, kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal) }
             .map_err(|s| anyhow!("reading the tap format failed ({})", describe(s)))?;
     let channels = format.mChannelsPerFrame as usize;
+    log::debug!(
+        "tap format: {} Hz, {channels} channels, {} bits, flags {:#x}",
+        format.mSampleRate,
+        format.mBitsPerChannel,
+        format.mFormatFlags
+    );
     let is_float32 = format.mFormatID == kAudioFormatLinearPCM
         && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
         && format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
@@ -684,6 +696,7 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     // SAFETY: valid dictionary and out-pointer.
     let status = unsafe { AudioHardwareCreateAggregateDevice(composition_cf, NonNull::from(&mut session.aggregate)) };
     check(status, "creating the processing device")?;
+    log::debug!("aggregate device {} created", session.aggregate);
 
     // A new device takes a moment to come to life.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -768,6 +781,7 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         )
     };
     check(status, "attaching to the processing device")?;
+    log::debug!("IO callback attached");
     if stop.is_requested() {
         return Ok(Ended::Stopped);
     }

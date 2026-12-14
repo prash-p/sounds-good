@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev libasound2-dev libclang-dev pkg-config \
+            pipewire pipewire-bin pipewire-pulse wireplumber pulseaudio-utils dbus
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test
+      - name: Release build
+        run: cargo build --release
+      - name: End-to-end test against a headless PipeWire
+        run: tests/e2e/linux-pipewire.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sounds-good-linux-x86_64
+          path: target/release/sounds-good
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test
+      - name: Release build
+        run: cargo build --release
+      - name: Smoke test
+        run: |
+          ./target/release/sounds-good.exe --version
+          ./target/release/sounds-good.exe devices
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sounds-good-windows-x86_64
+          path: target/release/sounds-good.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test
+      - name: Release build and app bundle
+        run: |
+          cargo build --release
+          scripts/bundle-macos.sh
+          ditto -c -k --keepParent "target/release/Sounds Good.app" sounds-good-macos.zip
+      - name: Smoke test
+        run: |
+          ./target/release/sounds-good --version
+          ./target/release/sounds-good devices
+      - name: Probe the tap route
+        continue-on-error: true
+        run: tests/e2e/macos-probe.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sounds-good-macos-arm64
+          path: sounds-good-macos.zip
+          if-no-files-found: error

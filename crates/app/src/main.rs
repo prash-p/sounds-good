@@ -100,7 +100,10 @@ fn load_settings() -> Settings {
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     match Cli::parse().command {
-        None => gui::run(load_settings()),
+        None => {
+            detach_own_console();
+            gui::run(load_settings())
+        }
         Some(Command::Run(args)) => run_headless(args),
         Some(Command::Devices) => list_devices(),
         Some(Command::Process { input, output, preset }) => process_file(input, output, preset),
@@ -113,6 +116,28 @@ fn main() -> anyhow::Result<()> {
         }
     }
 }
+
+/// On Windows a double-clicked program that can also be used from a
+/// terminal gets a console window of its own. Close it when it was opened
+/// just for us; leave a terminal we were started from alone.
+#[cfg(windows)]
+fn detach_own_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut attached = [0u32; 2];
+    // SAFETY: plain Win32 calls; the list has room for the two entries asked for.
+    unsafe {
+        if GetConsoleProcessList(attached.as_mut_ptr(), attached.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn detach_own_console() {}
 
 fn process_file(input: PathBuf, output: PathBuf, preset: Option<String>) -> anyhow::Result<()> {
     let mut params = load_settings().params;
@@ -200,6 +225,8 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
 
     engine.start(settings);
     let mut last_status = Status::Stopped;
+    let live = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let mut ticks = 0u32;
     loop {
         match quit_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -209,16 +236,23 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
         if status != last_status {
             match &status {
                 Status::Running(route) => eprintln!("\nrunning: {route}"),
-                Status::Error(message) => eprintln!("\nerror: {message} (retrying)"),
+                Status::Error(message) => eprintln!("\nerror: {message}"),
                 Status::Starting | Status::Stopped => {}
             }
             last_status = status;
         }
         if !args.quiet && matches!(last_status, Status::Running(_)) {
+            // A terminal gets one line that updates in place; a log file
+            // gets a line a second.
+            ticks += 1;
+            if !live && ticks % 4 != 0 {
+                continue;
+            }
             let m = shared.meters();
             eprint!(
-                "\rin {:>6.1} LUFS  out {:>6.1} LUFS  leveler {:>+5.1} dB  comp {:>5.1} dB  limiter {:>5.1} dB  \
-                 delay {:>4.1} ms  dropouts {}   ",
+                "{}in {:>6.1} LUFS  out {:>6.1} LUFS  leveler {:>+5.1} dB  comp {:>5.1} dB  limiter {:>5.1} dB  \
+                 delay {:>4.1} ms  dropouts {}{}",
+                if live { "\r" } else { "" },
                 m.input_lufs.max(-99.9),
                 m.output_lufs.max(-99.9),
                 m.leveler_gain_db,
@@ -226,6 +260,7 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
                 m.limiter_gain_db,
                 shared.latency_us.load(Relaxed) as f32 / 1000.0,
                 shared.dropouts.load(Relaxed),
+                if live { "   " } else { "\n" },
             );
         }
     }
