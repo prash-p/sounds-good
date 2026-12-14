@@ -272,9 +272,10 @@ tests/e2e/windows-cable.sh        # Windows with VB-CABLE as the default output,
 tests/e2e/loop-delay.sh           # the delay of the two-device route, on any system
 ```
 
-CI (`.github/workflows/ci.yml`) runs all of this on every push. Pushing a tag such as `v0.1.0`
-runs `.github/workflows/release.yml`, which builds every download and publishes them as a release
-of that name with `.github/release-notes.md` as its text.
+CI (`.github/workflows/ci.yml`) runs all of this on every push. To publish a release, open the
+*Actions* tab, choose *Release › Run workflow* and enter a version such as `v0.1.0`:
+`.github/workflows/release.yml` builds every download, creates the tag and publishes the release
+with `.github/release-notes.md` as its text. Pushing a tag does the same.
 
 ## Licence
 

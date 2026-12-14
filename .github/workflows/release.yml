@@ -1,12 +1,21 @@
 name: Release
 
-# Pushing a tag such as v0.1.0 builds the program for every system and
-# publishes the builds as a GitHub release of that name. Started by hand, it
-# builds the same files without publishing them.
+# Builds the program for every system and publishes the builds as a GitHub
+# release. Either
+#   * Actions tab > Release > Run workflow, with a version such as v0.1.0:
+#     the tag is made on the chosen branch and the release published
+#     (left empty, the files are built but nothing is published), or
+#   * push a tag such as v0.1.0, or create a release with a new tag on the
+#     Releases page: the files are added to it.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, such as v0.1.0 (empty: build only)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -34,9 +43,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Name of the files
         shell: bash
+        env:
+          REQUESTED: ${{ inputs.version }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             VERSION=${GITHUB_REF_NAME}
+          elif [ -n "$REQUESTED" ]; then
+            VERSION=$REQUESTED
           else
             VERSION=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-$(git rev-parse --short HEAD)
           fi
@@ -94,7 +107,7 @@ jobs:
   publish:
     name: Publish the release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.version != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -107,11 +120,20 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: sha256sum * | tee SHA256SUMS.txt
-      - name: Create the release
+      - name: Create the release, or add the files to it
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "Sounds Good ${GITHUB_REF_NAME#v}" \
-            --notes-file .github/release-notes.md \
-            --verify-tag
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then TAG=$GITHUB_REF_NAME; else TAG=$VERSION; fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
+            echo "::error::\"$TAG\" is not a version such as v0.1.0"; exit 1
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+              --title "Sounds Good ${TAG#v}" \
+              --notes-file .github/release-notes.md
+          fi
+          gh release view "$TAG" --json url --jq .url
