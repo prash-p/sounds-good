@@ -217,8 +217,15 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
     let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
     let mut engine = Engine::new(shared.clone());
 
+    // The first Ctrl-C stops cleanly. A second one does not wait for that:
+    // the audio system can keep a route busy (while macOS shows a permission
+    // dialog, for one), and the system cleans up after a process anyway.
     let (quit_tx, quit_rx) = std::sync::mpsc::channel();
+    let asked = std::sync::atomic::AtomicBool::new(false);
     ctrlc::set_handler(move || {
+        if asked.swap(true, Relaxed) {
+            std::process::exit(130);
+        }
         let _ = quit_tx.send(());
     })
     .context("installing the Ctrl-C handler")?;

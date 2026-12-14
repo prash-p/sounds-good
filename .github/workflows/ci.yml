@@ -87,9 +87,11 @@ jobs:
         run: |
           ./target/release/sounds-good --version
           ./target/release/sounds-good devices
-      - name: Probe the tap route
+      - name: End-to-end test of the tap route with a loopback device
         continue-on-error: true
-        run: tests/e2e/macos-probe.sh
+        run: |
+          cargo build --release --example record
+          tests/e2e/macos-tap.sh
       - uses: actions/upload-artifact@v4
         with:
           name: sounds-good-macos-arm64
