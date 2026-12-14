@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   workflow_dispatch:
 
 concurrency:
@@ -88,7 +90,6 @@ jobs:
           ./target/release/sounds-good --version
           ./target/release/sounds-good devices
       - name: End-to-end test of the tap route with a loopback device
-        continue-on-error: true
         run: |
           cargo build --release --example record
           tests/e2e/macos-tap.sh

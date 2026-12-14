@@ -71,6 +71,9 @@ struct RunArgs {
     /// Device to play on (an id from `sounds-good devices`)
     #[arg(long)]
     output: Option<String>,
+    /// Route the sound without processing it (for measuring the delay of a route)
+    #[arg(long)]
+    bypass: bool,
     /// Do not print the live meter line
     #[arg(long)]
     quiet: bool,
@@ -212,7 +215,7 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
     if args.output.is_some() {
         settings.output_device = args.output.clone();
     }
-    settings.params.enabled = true;
+    settings.params.enabled = !args.bypass;
 
     let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
     let mut engine = Engine::new(shared.clone());
