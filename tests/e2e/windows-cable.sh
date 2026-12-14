@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# End-to-end test of the route between two devices on Windows, for a machine
+# with a virtual audio cable (VB-CABLE) as its only or default output: Sounds
+# Good captures what is played on the cable (WASAPI loopback) and plays, 12 dB
+# quieter and unprocessed, on that same cable, so that a click goes round and
+# round. The spacing of the echoes is the delay of the route; see
+# loop-delay.sh. Run from the repository root in Git Bash.
+#
+# Usage: tests/e2e/windows-cable.sh
+set -uo pipefail
+
+BIN=target/release/sounds-good.exe
+"$BIN" devices
+CABLE=$("$BIN" devices 2>/dev/null | awk 'index($0, "CABLE Input") { hit = 1; next }
+    hit && /id:/ { sub(/^ *id: */, ""); sub(/\r$/, ""); print; exit }')
+if [ -z "$CABLE" ]; then
+    echo "::warning::no virtual cable on this machine; the Windows audio path was not exercised"
+    exit 0
+fi
+echo "virtual cable: $CABLE"
+
+FAILED=0
+for cycle in 0 480 240; do
+    echo "== cycle $cycle"
+    tests/e2e/loop-delay.sh "$CABLE" "$CABLE" "CABLE Output" "$cycle" || FAILED=1
+done
+exit $FAILED

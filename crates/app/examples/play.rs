@@ -1,7 +1,7 @@
 //! Test helper: plays a 16-bit WAV file on the default output device with a
 //! chosen IO buffer size, the way a low-latency application would.
 //!
-//! Usage: play FILE.wav BUFFER-FRAMES
+//! Usage: play FILE.wav|clicks:PERIOD-MS:SECONDS BUFFER-FRAMES   (0 frames: the device's default)
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -12,30 +12,54 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, file, buffer] = args.as_slice() else {
-        bail!("usage: play FILE.wav BUFFER-FRAMES");
+    let [_, source, buffer] = args.as_slice() else {
+        bail!("usage: play FILE.wav|clicks:PERIOD-MS:SECONDS BUFFER-FRAMES");
     };
     let buffer: u32 = buffer.parse().context("BUFFER-FRAMES")?;
-
-    let mut reader = hound::WavReader::open(file)?;
-    let spec = reader.spec();
-    let samples: Vec<f32> = reader
-        .samples::<i16>()
-        .map(|s| s.map(|v| v as f32 / 32_768.0))
-        .collect::<Result<_, _>>()?;
 
     let device = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| anyhow!("no output device"))?;
     let supported = device.default_output_config().map_err(|e| anyhow!("{e}"))?;
-    if supported.sample_format() != cpal::SampleFormat::F32
-        || supported.sample_rate() != spec.sample_rate
-        || supported.channels() != spec.channels
-    {
-        bail!("the device does not take the file's format as 32-bit float");
+    if supported.sample_format() != cpal::SampleFormat::F32 {
+        bail!("the device does not take 32-bit float samples");
     }
+    let rate = supported.sample_rate();
+    let channels = supported.channels() as usize;
+
+    let samples: Vec<f32> = if let Some(spec) = source.strip_prefix("clicks:") {
+        // A 5 ms burst of 1 kHz at the start of every period, at whatever
+        // rate and width the device runs.
+        let (period_ms, seconds) = spec.split_once(':').context("clicks:PERIOD-MS:SECONDS")?;
+        let period = rate as usize * period_ms.parse::<usize>()? / 1000;
+        let frames = rate as usize * seconds.parse::<usize>()?;
+        (0..frames)
+            .flat_map(|i| {
+                let t = i % period;
+                let v = if t < rate as usize / 200 {
+                    0.5 * (std::f32::consts::TAU * 1000.0 * t as f32 / rate as f32).sin()
+                } else {
+                    0.0
+                };
+                std::iter::repeat_n(v, channels)
+            })
+            .collect()
+    } else {
+        let mut reader = hound::WavReader::open(source)?;
+        let spec = reader.spec();
+        if spec.sample_rate != rate || spec.channels as usize != channels {
+            bail!("the device does not run at the file's rate and channel count");
+        }
+        reader
+            .samples::<i16>()
+            .map(|s| s.map(|v| v as f32 / 32_768.0))
+            .collect::<Result<_, _>>()?
+    };
+
     let mut config = supported.config();
-    config.buffer_size = cpal::BufferSize::Fixed(buffer);
+    if buffer > 0 {
+        config.buffer_size = cpal::BufferSize::Fixed(buffer);
+    }
 
     let finished = Arc::new(AtomicBool::new(false));
     let done = finished.clone();
@@ -57,7 +81,7 @@ fn main() -> anyhow::Result<()> {
         )
         .map_err(|e| anyhow!("{e}"))?;
     stream.play().map_err(|e| anyhow!("{e}"))?;
-    eprintln!("playing {file} with {buffer} frames per cycle");
+    eprintln!("playing {source} at {rate} Hz, {channels} channels, {buffer} frames per cycle");
     while !finished.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }

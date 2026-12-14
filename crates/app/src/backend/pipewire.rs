@@ -615,6 +615,8 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         Some((_, description)) => format!("Virtual device \"{SINK_DESCRIPTION}\", playing on {description}"),
         None => format!("Virtual device \"{SINK_DESCRIPTION}\", playing on the default output"),
     };
+    // Verified by measurement: nothing but the look-ahead is added.
+    shared.latency_exact.store(true, Relaxed);
     shared.set_status(Status::Running(route));
 
     while !stop.is_requested() && failure.borrow().is_none() {

@@ -107,6 +107,10 @@ pub struct Shared {
     /// any buffering between capture and playback. Device buffers that would
     /// exist without the app are not included.
     pub latency_us: AtomicU32,
+    /// Whether `latency_us` is the whole added delay (true where the route
+    /// runs inside the audio system's own cycle and this was measured) or
+    /// only the part the app can see, with the audio system adding more.
+    pub latency_exact: AtomicBool,
     /// Number of audible interruptions (buffer under- or overruns).
     pub dropouts: AtomicU32,
     /// Counts processed blocks; lets the UI see that audio is alive.
@@ -125,6 +129,7 @@ impl Shared {
             sample_rate: AtomicU32::new(0),
             channels: AtomicU32::new(0),
             latency_us: AtomicU32::new(0),
+            latency_exact: AtomicBool::new(false),
             dropouts: AtomicU32::new(0),
             blocks: AtomicU64::new(0),
             status: Mutex::new(Status::Stopped),
@@ -132,6 +137,17 @@ impl Shared {
         s.set_params(params);
         s.publish_meters(&Meters::default());
         s
+    }
+
+    /// The added delay as shown to the user: "1.5 ms", or "at least 12.0 ms"
+    /// where the audio system adds an amount the app cannot see.
+    pub fn delay_text(&self) -> String {
+        let ms = self.latency_us.load(Relaxed) as f32 / 1000.0;
+        if self.latency_exact.load(Relaxed) {
+            format!("{ms:.1} ms")
+        } else {
+            format!("at least {ms:.1} ms")
+        }
     }
 
     /// Hands new settings to the audio thread.

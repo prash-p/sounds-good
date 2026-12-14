@@ -36,6 +36,13 @@ jobs:
         run: cargo fmt --check
       - name: Lints
         run: cargo clippy --all-targets -- -D warnings
+      - name: Lints for Windows and macOS
+        # Checked from here on every push, so the more expensive runners
+        # only have to build, test and run.
+        run: |
+          rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
+          cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings
       - name: Tests
         run: cargo test
       - name: Release build
@@ -54,8 +61,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - name: Lints
-        run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test
       - name: Release build
@@ -64,20 +69,54 @@ jobs:
         run: |
           ./target/release/sounds-good.exe --version
           ./target/release/sounds-good.exe devices
+      - name: Install a virtual audio cable
+        uses: LABSN/sound-ci-helpers@v1
+      - name: End-to-end test through the virtual cable
+        shell: bash
+        run: |
+          cargo build --release --examples
+          tests/e2e/windows-cable.sh
       - uses: actions/upload-artifact@v4
         with:
           name: sounds-good-windows-x86_64
           path: target/release/sounds-good.exe
           if-no-files-found: error
 
+  # A minute on a macOS runner is billed as ten, so that job only runs when
+  # something it alone can check has changed, or when started by hand.
+  changes:
+    name: What changed
+    runs-on: ubuntu-24.04
+    outputs:
+      macos: ${{ steps.filter.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            macos:
+              - crates/app/src/backend/tap.rs
+              - crates/app/src/backend/buffers.rs
+              - crates/app/src/backend/devices.rs
+              - crates/app/build.rs
+              - crates/app/Cargo.toml
+              - crates/app/examples/**
+              - Cargo.lock
+              - packaging/macos/**
+              - scripts/bundle-macos.sh
+              - tests/e2e/macos-tap.sh
+              - tests/e2e/loop-delay.sh
+              - .github/workflows/ci.yml
+
   macos:
     name: macOS
+    needs: changes
+    if: needs.changes.outputs.macos == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - name: Lints
-        run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test
       - name: Release build and app bundle

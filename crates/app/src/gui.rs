@@ -215,14 +215,13 @@ impl App {
         });
         if matches!(status, Status::Running(_)) {
             let rate = self.shared.sample_rate.load(Relaxed);
-            let delay_ms = self.shared.latency_us.load(Relaxed) as f32 / 1000.0;
             let dropouts = self.shared.dropouts.load(Relaxed);
             let mut facts = Vec::new();
             if rate > 0 {
                 facts.push(format!("{:.1} kHz", rate as f32 / 1000.0));
             }
             if self.audio_is_flowing() {
-                facts.push(format!("adds {delay_ms:.1} ms delay"));
+                facts.push(format!("adds {} delay", self.shared.delay_text()));
             }
             if dropouts > 0 {
                 facts.push(format!("{dropouts} dropouts"));

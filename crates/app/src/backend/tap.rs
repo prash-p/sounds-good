@@ -42,13 +42,13 @@ use objc2_core_audio::{
     kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyTranslatePIDToProcessObject,
     kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
-    kAudioProcessPropertyPID, kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
-    kAudioTapPropertyDescription, kAudioTapPropertyFormat, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID,
-    AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop, AudioHardwareCreateAggregateDevice,
-    AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap,
-    AudioHardwareIOProcStreamUsage, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
-    AudioObjectPropertyAddress, AudioObjectPropertyScope, AudioObjectPropertySelector, AudioObjectSetPropertyData,
-    CATapDescription, CATapMuteBehavior,
+    kAudioProcessPropertyPID, kAudioStreamPropertyLatency, kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey,
+    kAudioSubTapUIDKey, kAudioTapPropertyDescription, kAudioTapPropertyFormat, AudioDeviceCreateIOProcID,
+    AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
+    AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice,
+    AudioHardwareDestroyProcessTap, AudioHardwareIOProcStreamUsage, AudioObjectGetPropertyData,
+    AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
+    AudioObjectPropertySelector, AudioObjectSetPropertyData, CATapDescription, CATapMuteBehavior,
 };
 use objc2_core_audio_types::{
     kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatLinearPCM, AudioBuffer, AudioBufferList,
@@ -57,9 +57,8 @@ use objc2_core_audio_types::{
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSProcessInfo, NSString, NSUUID};
 
-use super::buffers::{Cycle, Drain, Feeder, RawBuffer, Renderer};
+use super::buffers::{Cycle, RawBuffer, Renderer};
 use super::{DeviceInfo, DeviceList};
-use crate::bridge::{bridge, BridgeConfig};
 use crate::config::Settings;
 use crate::engine::{NeedsUser, Stop};
 use crate::shared::{AudioLink, Shared, Status};
@@ -247,6 +246,33 @@ fn get_string(object: AudioObjectID, selector: AudioObjectPropertySelector) -> O
 fn stream_count(device: AudioObjectID, scope: AudioObjectPropertyScope) -> usize {
     // SAFETY: the property is an array of object ids.
     unsafe { get_list::<AudioObjectID>(device, kAudioDevicePropertyStreams, scope) }.map_or(0, |s| s.len())
+}
+
+/// A frame count the device reports (latency, safety offset), 0 if it
+/// reports none.
+fn frames_of(object: AudioObjectID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) -> u32 {
+    // SAFETY: these properties are `u32` frame counts.
+    unsafe { get::<u32>(object, selector, scope) }.unwrap_or(0)
+}
+
+/// The latency each of the device's streams reports, in frames.
+fn stream_latencies(device: AudioObjectID, scope: AudioObjectPropertyScope) -> Vec<u32> {
+    // SAFETY: the property is an array of object ids.
+    unsafe { get_list::<AudioObjectID>(device, kAudioDevicePropertyStreams, scope) }
+        .unwrap_or_default()
+        .into_iter()
+        .map(|stream| frames_of(stream, kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal))
+        .collect()
+}
+
+/// What Core Audio says of one direction of a device: device latency,
+/// safety offset and the latency of the stream in use.
+fn reported_delay(device: AudioObjectID, scope: AudioObjectPropertyScope, last_stream: bool) -> u32 {
+    let streams = stream_latencies(device, scope);
+    let stream = if last_stream { streams.last() } else { streams.first() };
+    frames_of(device, kAudioDevicePropertyLatency, scope)
+        + frames_of(device, kAudioDevicePropertySafetyOffset, scope)
+        + stream.copied().unwrap_or(0)
 }
 
 fn is_alive(device: AudioObjectID) -> bool {
@@ -499,15 +525,7 @@ unsafe extern "C-unwind" fn io_proc<T: Cycle>(
 /// Asks Core Audio not to deliver the hardware's own inputs (a headset's
 /// microphone) to our callback: we never read them, and leaving them on
 /// makes macOS treat us as a microphone user. Purely cosmetic if it fails.
-///
-/// `more_follow` says that the device has further input streams after the
-/// hardware's (the tap) which must stay on.
-fn switch_off_hardware_inputs(
-    device: AudioObjectID,
-    io_proc: AudioDeviceIOProcID,
-    hardware_inputs: usize,
-    more_follow: bool,
-) {
+fn switch_off_hardware_inputs(device: AudioObjectID, io_proc: AudioDeviceIOProcID, hardware_inputs: usize) {
     if hardware_inputs == 0 {
         return;
     }
@@ -554,12 +572,7 @@ fn switch_off_hardware_inputs(
         let room = (io_size as usize).saturating_sub(header) / 4;
         // Only when the layout is the expected "hardware inputs, then the
         // tap"; anything else is left exactly as it is.
-        let expected = if more_follow {
-            streams > hardware_inputs
-        } else {
-            streams == hardware_inputs
-        };
-        if !expected || streams > room {
+        if streams <= hardware_inputs || streams > room {
             return;
         }
         let flags = ptr::addr_of_mut!((*usage).mStreamIsOn).cast::<u32>();
@@ -663,9 +676,6 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         procs: Vec::new(),
         clients: Vec::new(),
     };
-    // For experiments only: read the tap from an aggregate of its own and
-    // play on the device directly, instead of one aggregate for both.
-    let split = std::env::var("SOUNDS_GOOD_TAP_TOPOLOGY").as_deref() == Ok("split");
 
     // 1. The tap: everything played on the device's first stream by anyone
     //    but us, silenced at the device for as long as we are reading it.
@@ -677,14 +687,21 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     );
     let excluded = NSArray::from_retained_slice(&[NSNumber::new_u32(me)]);
     let device_uid = NSString::from_str(&device.uid);
+    // For measurements only: a tap of everything on every device, mixed to
+    // stereo, instead of the tap of the one device's stream.
+    let global = std::env::var("SOUNDS_GOOD_TAP_KIND").is_ok_and(|v| v == "global");
     // SAFETY: plain Objective-C calls with valid arguments.
     let description = unsafe {
-        let d = CATapDescription::initExcludingProcesses_andDeviceUID_withStream(
-            CATapDescription::alloc(),
-            &excluded,
-            &device_uid,
-            0,
-        );
+        let d = if global {
+            CATapDescription::initStereoGlobalTapButExcludeProcesses(CATapDescription::alloc(), &excluded)
+        } else {
+            CATapDescription::initExcludingProcesses_andDeviceUID_withStream(
+                CATapDescription::alloc(),
+                &excluded,
+                &device_uid,
+                0,
+            )
+        };
         d.setName(&NSString::from_str("Sounds Good"));
         d.setPrivate(true);
         d.setMuteBehavior(CATapMuteBehavior::MutedWhenTapped);
@@ -727,12 +744,6 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         transport(device.id),
         kAudioDeviceTransportTypeBluetooth | kAudioDeviceTransportTypeBluetoothLE | kAudioDeviceTransportTypeVirtual
     );
-    // For experiments only.
-    let drift = match std::env::var("SOUNDS_GOOD_TAP_DRIFT").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => drift,
-    };
     let yes = NSNumber::new_bool(true);
     let no = NSNumber::new_bool(false);
     let sub_device = dictionary(&[(kAudioSubDeviceUIDKey, &device_uid)]);
@@ -744,19 +755,16 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
     let sub_taps = NSArray::from_retained_slice(&[sub_tap]);
     let aggregate_uid = NSUUID::UUID().UUIDString();
     let aggregate_name = NSString::from_str("Sounds Good");
-    let mut entries: Vec<(&CStr, &AnyObject)> = vec![
+    let composition = dictionary(&[
         (kAudioAggregateDeviceNameKey, &aggregate_name),
         (kAudioAggregateDeviceUIDKey, &aggregate_uid),
         (kAudioAggregateDeviceIsPrivateKey, &yes),
         (kAudioAggregateDeviceIsStackedKey, &no),
+        (kAudioAggregateDeviceMainSubDeviceKey, &device_uid),
+        (kAudioAggregateDeviceSubDeviceListKey, &sub_devices),
         (kAudioAggregateDeviceTapListKey, &sub_taps),
         (kAudioAggregateDeviceTapAutoStartKey, &yes),
-    ];
-    if !split {
-        entries.push((kAudioAggregateDeviceMainSubDeviceKey, &device_uid));
-        entries.push((kAudioAggregateDeviceSubDeviceListKey, &sub_devices));
-    }
-    let composition = dictionary(&entries);
+    ]);
     // SAFETY: `NSDictionary` and `CFDictionary` are the same object type
     // (toll-free bridged), so the reference can be reinterpreted.
     let composition_cf: &CFDictionary = unsafe { &*Retained::as_ptr(&composition).cast::<CFDictionary>() };
@@ -833,49 +841,44 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         frames
     };
     let frames = set_cycle(session.aggregate);
-    if split {
-        set_cycle(device.id);
-    }
 
-    if log::log_enabled!(log::Level::Debug) {
-        let frames_of = |object, selector, scope| {
-            // SAFETY: these properties are `u32` frame counts.
-            unsafe { get::<u32>(object, selector, scope) }.map_or(-1, |v| v as i64)
-        };
-        for (name, object) in [("aggregate", session.aggregate), ("device", device.id)] {
-            log::debug!(
-                "{name}: cycle {} frames; input latency {} + safety {}; output latency {} + safety {}; drift compensation {drift}",
-                frames_of(object, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal),
-                frames_of(object, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput),
-                frames_of(object, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput),
-                frames_of(object, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput),
-                frames_of(object, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput),
-            );
-        }
+    // What Core Audio itself reports for the way through the aggregate:
+    // how old the tap's sound is when a cycle starts, the cycle, and how
+    // much later than on the bare device the output is played. The tap
+    // holds sound back for longer than this says (see the README), so the
+    // figure is shown as a lower bound.
+    let capture_delay = reported_delay(session.aggregate, kAudioObjectPropertyScopeInput, true);
+    let playback_delay = reported_delay(session.aggregate, kAudioObjectPropertyScopeOutput, false);
+    let device_delay = reported_delay(device.id, kAudioObjectPropertyScopeOutput, false);
+    let cycle = match frames_of(
+        session.aggregate,
+        kAudioDevicePropertyBufferFrameSize,
+        kAudioObjectPropertyScopeGlobal,
+    ) {
+        0 => frames,
+        n => n,
+    };
+    let host_delay = capture_delay + cycle + playback_delay.saturating_sub(device_delay);
+    for (name, object) in [("aggregate", session.aggregate), ("device", device.id)] {
+        log::debug!(
+            "{name}: cycle {} frames; input latency {} + safety {}, streams {:?}; output latency {} + safety {}, streams {:?}",
+            frames_of(object, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal),
+            frames_of(object, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput),
+            frames_of(object, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput),
+            stream_latencies(object, kAudioObjectPropertyScopeInput),
+            frames_of(object, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput),
+            frames_of(object, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput),
+            stream_latencies(object, kAudioObjectPropertyScopeOutput),
+        );
     }
+    log::debug!("drift compensation {drift}; Core Audio reports {host_delay} frames on the way through");
 
     // 3. The IO callbacks. Creating the one that reads the tap is what
     //    makes macOS ask for permission the first time, and the call waits
     //    for the answer.
-    if split {
-        let (capture, playback) = bridge(
-            BridgeConfig {
-                in_rate: rate as u32,
-                in_channels: channels,
-                out_rate: device_rate as u32,
-                out_channels: channels,
-                safety_ms: settings.safety_ms,
-            },
-            shared.clone(),
-        );
-        session.attach(session.aggregate, Feeder::new(capture, channels))?;
-        let playback = session.attach(device.id, Drain::new(playback, channels))?;
-        switch_off_hardware_inputs(device.id, playback, hardware_inputs, false);
-    } else {
-        let renderer = Renderer::new(AudioLink::new(shared.clone()), rate as f32, channels);
-        let io = session.attach(session.aggregate, renderer)?;
-        switch_off_hardware_inputs(session.aggregate, io, hardware_inputs, true);
-    }
+    let renderer = Renderer::new(AudioLink::new(shared.clone()), rate as f32, channels, host_delay as f32);
+    let io = session.attach(session.aggregate, renderer)?;
+    switch_off_hardware_inputs(session.aggregate, io, hardware_inputs);
     log::debug!("IO callbacks attached");
     if stop.is_requested() {
         return Ok(Ended::Stopped);
@@ -897,6 +900,7 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         "processing \"{}\" at {rate} Hz, {channels} channels, {frames} frames per cycle",
         device.name
     );
+    shared.latency_exact.store(false, Relaxed);
     shared.set_status(Status::Running(format!(
         "Processing everything played on {}",
         device.name

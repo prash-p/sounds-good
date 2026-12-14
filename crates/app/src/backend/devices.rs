@@ -144,7 +144,10 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
         bail!("\"{}\" cannot be captured from", capture.2);
     }
 
-    let feeds_back = |id: &String| SAME_ID_MEANS_FEEDBACK && *id == capture.1;
+    // The end-to-end test measures the route's delay from the echoes of a
+    // deliberate loop; nobody else should want one.
+    let loop_wanted = std::env::var_os("SOUNDS_GOOD_ALLOW_FEEDBACK").is_some();
+    let feeds_back = |id: &String| SAME_ID_MEANS_FEEDBACK && !loop_wanted && *id == capture.1;
     let output = match &settings.output_device {
         Some(id) => find(id).ok_or_else(|| anyhow!("the output device is not connected"))?,
         None => {
@@ -365,6 +368,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         chosen.output_name,
         output_config.sample_rate
     );
+    shared.latency_exact.store(false, Relaxed);
     shared.set_status(Status::Running(format!(
         "Capturing {}, playing on {}",
         chosen.capture_name, chosen.output_name

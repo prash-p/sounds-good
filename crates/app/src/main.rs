@@ -71,6 +71,9 @@ struct RunArgs {
     /// Device to play on (an id from `sounds-good devices`)
     #[arg(long)]
     output: Option<String>,
+    /// Output volume in dB, 0 or below [default: saved settings]
+    #[arg(long, allow_negative_numbers = true)]
+    volume: Option<f32>,
     /// Frames per audio cycle to ask the devices for [default: saved settings, normally automatic]
     #[arg(long)]
     buffer_frames: Option<u32>,
@@ -218,10 +221,14 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
     if args.output.is_some() {
         settings.output_device = args.output.clone();
     }
+    if let Some(db) = args.volume {
+        settings.volume_db = db;
+    }
     if let Some(frames) = args.buffer_frames {
         settings.buffer_frames = frames;
     }
     settings.params.enabled = !args.bypass;
+    let settings = settings.sanitized();
 
     let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
     let mut engine = Engine::new(shared.clone());
@@ -267,22 +274,22 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
             let m = shared.meters();
             eprint!(
                 "{}in {:>6.1} LUFS  out {:>6.1} LUFS  leveler {:>+5.1} dB  comp {:>5.1} dB  limiter {:>5.1} dB  \
-                 delay {:>4.1} ms  dropouts {}{}",
+                 delay {}  dropouts {}{}",
                 if live { "\r" } else { "" },
                 m.input_lufs.max(-99.9),
                 m.output_lufs.max(-99.9),
                 m.leveler_gain_db,
                 m.compressor_gain_db,
                 m.limiter_gain_db,
-                shared.latency_us.load(Relaxed) as f32 / 1000.0,
+                shared.delay_text(),
                 shared.dropouts.load(Relaxed),
                 if live { "   " } else { "\n" },
             );
         }
     }
     eprintln!(
-        "\nstopping (reported delay {:.1} ms, dropouts {})",
-        shared.latency_us.load(Relaxed) as f32 / 1000.0,
+        "\nstopping (added delay {}, dropouts {})",
+        shared.delay_text(),
         shared.dropouts.load(Relaxed)
     );
     engine.stop();
