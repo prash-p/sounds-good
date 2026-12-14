@@ -1,0 +1,355 @@
+//! State shared between the audio threads and everything else.
+//!
+//! Audio callbacks must never block, so nothing here that they touch uses a
+//! lock: settings travel to the audio thread and meter readings travel back
+//! through plain atomics. A reader may see a half-updated set of settings for
+//! one block (some fields new, some old); for independent gain parameters
+//! that is harmless.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
+
+use sounds_good_dsp::{Meters, Params, Processor};
+
+/// An `f32` that can be shared between threads.
+#[derive(Debug)]
+pub struct AtomicF32(AtomicU32);
+
+impl AtomicF32 {
+    pub const fn new(v: f32) -> Self {
+        Self(AtomicU32::new(v.to_bits()))
+    }
+    #[inline]
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Relaxed))
+    }
+    #[inline]
+    pub fn set(&self, v: f32) {
+        self.0.store(v.to_bits(), Relaxed);
+    }
+}
+
+const PARAM_FIELDS: usize = 16;
+
+fn params_to_array(p: &Params) -> [f32; PARAM_FIELDS] {
+    [
+        p.target_lufs,
+        p.leveler_amount,
+        p.max_boost_db,
+        p.max_cut_db,
+        p.leveler_attack_s,
+        p.leveler_release_s,
+        p.leveler_hold_s,
+        p.gate_lufs,
+        p.comp_threshold_db,
+        p.comp_ratio,
+        p.comp_knee_db,
+        p.comp_attack_ms,
+        p.comp_release_ms,
+        p.ceiling_db,
+        p.lookahead_ms,
+        p.limiter_release_ms,
+    ]
+}
+
+fn params_from_array(a: &[f32; PARAM_FIELDS], enabled: bool) -> Params {
+    Params {
+        enabled,
+        target_lufs: a[0],
+        leveler_amount: a[1],
+        max_boost_db: a[2],
+        max_cut_db: a[3],
+        leveler_attack_s: a[4],
+        leveler_release_s: a[5],
+        leveler_hold_s: a[6],
+        gate_lufs: a[7],
+        comp_threshold_db: a[8],
+        comp_ratio: a[9],
+        comp_knee_db: a[10],
+        comp_attack_ms: a[11],
+        comp_release_ms: a[12],
+        ceiling_db: a[13],
+        lookahead_ms: a[14],
+        limiter_release_ms: a[15],
+    }
+}
+
+/// What the engine is doing, for display.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum Status {
+    /// Not routing audio.
+    #[default]
+    Stopped,
+    /// Setting up devices.
+    Starting,
+    /// Audio is flowing through the processor. The text describes the route.
+    Running(String),
+    /// Something went wrong; the engine retries periodically.
+    Error(String),
+}
+
+/// Everything the UI and the audio threads exchange.
+#[derive(Debug)]
+pub struct Shared {
+    params: [AtomicF32; PARAM_FIELDS],
+    enabled: AtomicBool,
+    /// Bumped on every settings change so audio threads notice cheaply.
+    generation: AtomicU32,
+    /// Output volume in dB (≤ 0), applied after the processor.
+    volume_db: AtomicF32,
+
+    meters: [AtomicF32; 7],
+    /// Sample rate of the running stream, 0 when stopped.
+    pub sample_rate: AtomicU32,
+    /// Channel count of the running stream.
+    pub channels: AtomicU32,
+    /// Delay added by Sounds Good itself, in microseconds: look-ahead plus
+    /// any buffering between capture and playback. Device buffers that would
+    /// exist without the app are not included.
+    pub latency_us: AtomicU32,
+    /// Number of audible interruptions (buffer under- or overruns).
+    pub dropouts: AtomicU32,
+    /// Counts processed blocks; lets the UI see that audio is alive.
+    pub blocks: AtomicU64,
+    status: Mutex<Status>,
+}
+
+impl Shared {
+    pub fn new(params: &Params, volume_db: f32) -> Self {
+        let s = Self {
+            params: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            enabled: AtomicBool::new(true),
+            generation: AtomicU32::new(0),
+            volume_db: AtomicF32::new(volume_db.min(0.0)),
+            meters: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            sample_rate: AtomicU32::new(0),
+            channels: AtomicU32::new(0),
+            latency_us: AtomicU32::new(0),
+            dropouts: AtomicU32::new(0),
+            blocks: AtomicU64::new(0),
+            status: Mutex::new(Status::Stopped),
+        };
+        s.set_params(params);
+        s.publish_meters(&Meters::default());
+        s
+    }
+
+    /// Hands new settings to the audio thread.
+    pub fn set_params(&self, p: &Params) {
+        for (slot, v) in self.params.iter().zip(params_to_array(p)) {
+            slot.set(v);
+        }
+        self.enabled.store(p.enabled, Relaxed);
+        self.generation.fetch_add(1, Relaxed);
+    }
+
+    pub fn params(&self) -> Params {
+        let a: [f32; PARAM_FIELDS] = std::array::from_fn(|i| self.params[i].get());
+        params_from_array(&a, self.enabled.load(Relaxed))
+    }
+
+    pub fn set_volume_db(&self, db: f32) {
+        self.volume_db.set(db.min(0.0));
+    }
+
+    pub fn volume_db(&self) -> f32 {
+        self.volume_db.get()
+    }
+
+    pub fn meters(&self) -> Meters {
+        Meters {
+            input_lufs: self.meters[0].get(),
+            output_lufs: self.meters[1].get(),
+            input_peak_db: self.meters[2].get(),
+            output_peak_db: self.meters[3].get(),
+            leveler_gain_db: self.meters[4].get(),
+            compressor_gain_db: self.meters[5].get(),
+            limiter_gain_db: self.meters[6].get(),
+        }
+    }
+
+    fn publish_meters(&self, m: &Meters) {
+        let values = [
+            m.input_lufs,
+            m.output_lufs,
+            m.input_peak_db,
+            m.output_peak_db,
+            m.leveler_gain_db,
+            m.compressor_gain_db,
+            m.limiter_gain_db,
+        ];
+        for (slot, v) in self.meters.iter().zip(values) {
+            slot.set(v);
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Not for audio threads (takes a lock).
+    pub fn set_status(&self, status: Status) {
+        if let Ok(mut s) = self.status.lock() {
+            *s = status;
+        }
+    }
+
+    /// Marks the stream as gone: clears meters and stream facts.
+    pub fn clear_stream(&self) {
+        self.sample_rate.store(0, Relaxed);
+        self.channels.store(0, Relaxed);
+        self.latency_us.store(0, Relaxed);
+        self.publish_meters(&Meters::default());
+    }
+}
+
+/// The audio thread's end of [`Shared`]: applies pending settings to a
+/// processor and publishes its meters. Lock-free.
+#[derive(Debug)]
+pub struct AudioLink {
+    shared: std::sync::Arc<Shared>,
+    seen_generation: u32,
+}
+
+impl AudioLink {
+    pub fn new(shared: std::sync::Arc<Shared>) -> Self {
+        Self {
+            shared,
+            // One behind, so the first sync always applies the settings.
+            seen_generation: u32::MAX,
+        }
+    }
+
+    pub fn shared(&self) -> &Shared {
+        &self.shared
+    }
+
+    /// Call at the start of every block.
+    #[inline]
+    pub fn sync(&mut self, processor: &mut Processor) {
+        let generation = self.shared.generation.load(Relaxed);
+        if generation != self.seen_generation {
+            self.seen_generation = generation;
+            processor.set_params(&self.shared.params());
+        }
+    }
+
+    /// Call at the end of every block.
+    #[inline]
+    pub fn publish(&self, processor: &Processor, extra_latency_frames: f32) {
+        self.shared.publish_meters(&processor.meters());
+        let frames = processor.latency_frames() as f32 + extra_latency_frames;
+        let us = frames / processor.sample_rate() * 1e6;
+        self.shared.latency_us.store(us as u32, Relaxed);
+        self.shared.blocks.fetch_add(1, Relaxed);
+    }
+}
+
+/// A gain that moves to its target over a few milliseconds instead of
+/// jumping, so volume changes do not click.
+#[derive(Clone, Copy, Debug)]
+pub struct SmoothGain {
+    current: f32,
+    coef: f32,
+}
+
+impl SmoothGain {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            current: 1.0,
+            coef: 1.0 - (-1.0 / (0.01 * sample_rate)).exp(),
+        }
+    }
+
+    /// Multiplies an interleaved block by the gain while gliding to `target`.
+    #[inline]
+    pub fn apply(&mut self, buf: &mut [f32], channels: usize, target: f32) {
+        if (self.current - target).abs() < 1e-5 {
+            self.current = target;
+            if target != 1.0 {
+                for s in buf {
+                    *s *= target;
+                }
+            }
+            return;
+        }
+        for frame in buf.chunks_exact_mut(channels) {
+            self.current += (target - self.current) * self.coef;
+            for s in frame {
+                *s *= self.current;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sounds_good_dsp::Preset;
+    use std::sync::Arc;
+
+    #[test]
+    fn params_round_trip_through_atomics() {
+        for preset in Preset::ALL {
+            let mut p = Params::preset(preset);
+            p.enabled = preset != Preset::Night;
+            p.target_lufs = -17.5;
+            let shared = Shared::new(&p, -3.0);
+            assert_eq!(shared.params(), p);
+            assert_eq!(shared.volume_db(), -3.0);
+        }
+    }
+
+    #[test]
+    fn every_param_field_is_carried() {
+        // Give each field a distinct value; a field missing from the array
+        // conversion would come back as the default.
+        let mut a = [0.0f32; PARAM_FIELDS];
+        for (i, v) in a.iter_mut().enumerate() {
+            *v = i as f32 + 0.5;
+        }
+        let p = params_from_array(&a, false);
+        assert_eq!(params_to_array(&p), a);
+        assert!(!p.enabled);
+    }
+
+    #[test]
+    fn audio_link_applies_changes_once() {
+        let shared = Arc::new(Shared::new(&Params::preset(Preset::Night), 0.0));
+        let mut link = AudioLink::new(shared.clone());
+        let mut proc = Processor::new(48_000.0, 2);
+        link.sync(&mut proc);
+        assert_eq!(proc.params().matching_preset(), Some(Preset::Night));
+        shared.set_params(&Params::preset(Preset::Gentle));
+        link.sync(&mut proc);
+        assert_eq!(proc.params().matching_preset(), Some(Preset::Gentle));
+        link.publish(&proc, 48.0);
+        // 72 frames look-ahead + 48 extra at 48 kHz = 2.5 ms.
+        assert_eq!(shared.latency_us.load(Relaxed), 2500);
+        assert_eq!(shared.blocks.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn volume_never_exceeds_unity() {
+        let shared = Shared::new(&Params::default(), 6.0);
+        assert_eq!(shared.volume_db(), 0.0);
+        shared.set_volume_db(3.0);
+        assert_eq!(shared.volume_db(), 0.0);
+    }
+
+    #[test]
+    fn smooth_gain_glides_and_settles() {
+        let mut g = SmoothGain::new(48_000.0);
+        let mut buf = vec![1.0f32; 2 * 4800];
+        g.apply(&mut buf, 2, 0.25);
+        assert!(buf[0] > 0.9, "jumped: {}", buf[0]);
+        for w in buf.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            assert!((w[0][0] - w[1][0]).abs() < 0.01);
+        }
+        assert!((buf[buf.len() - 1] - 0.25).abs() < 0.01);
+        let mut buf = vec![1.0f32; 2 * 4800];
+        g.apply(&mut buf, 2, 0.25);
+        g.apply(&mut buf, 2, 0.25);
+        assert!((buf[buf.len() - 1] - 0.0625).abs() < 1e-3);
+    }
+}

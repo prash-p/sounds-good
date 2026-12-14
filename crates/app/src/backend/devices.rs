@@ -1,0 +1,359 @@
+//! Route between two audio devices: capture from one, play on another.
+//!
+//! This works wherever the system offers a device that carries what the
+//! applications play:
+//!
+//! * **Windows** – any output device can be captured in loopback. Point the
+//!   system at a spare output (a virtual cable such as VB-CABLE, or an unused
+//!   HDMI/monitor output), capture that, and play on the real speakers.
+//! * **macOS before 14.2** – a virtual device such as BlackHole.
+//! * **Linux without PipeWire** – a monitor source.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, ErrorKind, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
+
+use super::{looks_virtual, DeviceInfo, DeviceList};
+use crate::bridge::{bridge, BridgeConfig, CaptureSide, PlaybackSide};
+use crate::config::Settings;
+use crate::engine::Stop;
+use crate::shared::{Shared, Status};
+
+/// Capturing what an output device plays is only possible on Windows
+/// (WASAPI loopback). Elsewhere capture needs a real input device.
+const OUTPUTS_CAN_BE_CAPTURED: bool = cfg!(windows);
+
+const STREAM_TIMEOUT: Option<Duration> = Some(Duration::from_secs(5));
+
+fn name_of(device: &cpal::Device) -> String {
+    device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| device.to_string())
+}
+
+fn id_of(device: &cpal::Device) -> Option<String> {
+    device.id().ok().map(|id| id.to_string())
+}
+
+/// All devices of the default host, as `(device, id, name)`.
+fn all_devices(host: &cpal::Host) -> anyhow::Result<Vec<(cpal::Device, String, String)>> {
+    Ok(host
+        .devices()
+        .context("listing audio devices")?
+        .filter_map(|d| {
+            let id = id_of(&d)?;
+            let name = name_of(&d);
+            Some((d, id, name))
+        })
+        .collect())
+}
+
+pub fn list_devices() -> anyhow::Result<DeviceList> {
+    let host = cpal::default_host();
+    let default_out = host.default_output_device().and_then(|d| id_of(&d));
+    let default_in = host.default_input_device().and_then(|d| id_of(&d));
+    let mut list = DeviceList::default();
+    for (device, id, name) in all_devices(&host)? {
+        if device.supports_output() {
+            list.outputs.push(DeviceInfo {
+                id: id.clone(),
+                name: name.clone(),
+                is_default: default_out.as_deref() == Some(&id),
+            });
+            if OUTPUTS_CAN_BE_CAPTURED {
+                list.captures.push(DeviceInfo {
+                    id: id.clone(),
+                    name: format!("{name} (what it plays)"),
+                    is_default: default_out.as_deref() == Some(&id),
+                });
+            }
+        }
+        if device.supports_input() {
+            list.captures.push(DeviceInfo {
+                id: id.clone(),
+                name,
+                is_default: default_in.as_deref() == Some(&id),
+            });
+        }
+    }
+    Ok(list)
+}
+
+struct Chosen {
+    capture: cpal::Device,
+    capture_name: String,
+    output: cpal::Device,
+    output_name: String,
+}
+
+/// Works out which two devices to use from the settings and what exists.
+fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
+    let devices = all_devices(host)?;
+    let find = |wanted: &str| devices.iter().find(|(_, id, _)| id == wanted);
+    let default_out = host.default_output_device().and_then(|d| id_of(&d));
+    let default_in = host.default_input_device().and_then(|d| id_of(&d));
+
+    let can_capture =
+        |d: &cpal::Device| d.supports_input() || (OUTPUTS_CAN_BE_CAPTURED && d.supports_output());
+
+    let capture = match &settings.capture_device {
+        Some(id) => find(id).ok_or_else(|| anyhow!("the capture device is not connected"))?,
+        None => {
+            // Prefer a virtual device: that is where system audio is sent on
+            // purpose. On Windows the default output is the natural choice
+            // (the user points the system at the cable). Otherwise fall back
+            // to the default input.
+            let default_virtual_out = default_out
+                .as_deref()
+                .and_then(find)
+                .filter(|(d, _, name)| OUTPUTS_CAN_BE_CAPTURED && can_capture(d) && looks_virtual(name));
+            default_virtual_out
+                .or_else(|| {
+                    devices
+                        .iter()
+                        .find(|(d, _, name)| can_capture(d) && looks_virtual(name))
+                })
+                .or_else(|| {
+                    if OUTPUTS_CAN_BE_CAPTURED {
+                        default_out.as_deref().and_then(find)
+                    } else {
+                        default_in.as_deref().and_then(find)
+                    }
+                })
+                .ok_or_else(|| anyhow!("no device to capture system audio from was found"))?
+        }
+    };
+    if !can_capture(&capture.0) {
+        bail!("\"{}\" cannot be captured from", capture.2);
+    }
+
+    let output = match &settings.output_device {
+        Some(id) => find(id).ok_or_else(|| anyhow!("the output device is not connected"))?,
+        None => {
+            // The system default, unless that is where we capture from (the
+            // usual set-up on Windows); then the first real output.
+            let default = default_out
+                .as_deref()
+                .and_then(find)
+                .filter(|(d, id, name)| d.supports_output() && *id != capture.1 && !looks_virtual(name));
+            default
+                .or_else(|| {
+                    devices
+                        .iter()
+                        .find(|(d, id, name)| d.supports_output() && *id != capture.1 && !looks_virtual(name))
+                })
+                .ok_or_else(|| anyhow!("choose the speakers or headphones to play on"))?
+        }
+    };
+    if !output.0.supports_output() {
+        bail!("\"{}\" cannot play audio", output.2);
+    }
+    if output.1 == capture.1 {
+        bail!(
+            "capture and playback are both set to \"{}\"; that would feed the sound back into \
+             itself. Send system audio to a different (virtual or unused) output and capture that",
+            output.2
+        );
+    }
+    Ok(Chosen {
+        capture: capture.0.clone(),
+        capture_name: capture.2.clone(),
+        output: output.0.clone(),
+        output_name: output.2.clone(),
+    })
+}
+
+fn stream_config(supported: &SupportedStreamConfig, buffer_frames: u32) -> StreamConfig {
+    let mut config = supported.config();
+    config.buffer_size = match (buffer_frames, supported.buffer_size()) {
+        (0, _) => BufferSize::Default,
+        (n, SupportedBufferSize::Range { min, max }) => BufferSize::Fixed(n.clamp(*min, *max)),
+        (n, SupportedBufferSize::Unknown) => BufferSize::Fixed(n),
+    };
+    config
+}
+
+/// First error a stream reported, for the supervising loop.
+#[derive(Default)]
+struct Failure {
+    flag: AtomicBool,
+    message: Mutex<Option<String>>,
+}
+
+impl Failure {
+    fn callback(self: &Arc<Self>, what: &'static str, shared: Arc<Shared>) -> impl FnMut(cpal::Error) + Send + 'static {
+        let me = self.clone();
+        move |err: cpal::Error| {
+            if err.kind() == ErrorKind::Xrun {
+                // The device itself glitched; nothing to restart.
+                shared.dropouts.fetch_add(1, Relaxed);
+                return;
+            }
+            if let Ok(mut m) = me.message.lock() {
+                m.get_or_insert_with(|| format!("{what} stopped: {err}"));
+            }
+            me.flag.store(true, Relaxed);
+        }
+    }
+}
+
+fn build_capture(
+    device: &cpal::Device,
+    config: StreamConfig,
+    format: SampleFormat,
+    mut side: CaptureSide,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
+) -> anyhow::Result<cpal::Stream> {
+    macro_rules! input {
+        ($t:ty, $conv:expr) => {
+            device.build_input_stream(
+                config,
+                move |data: &[$t], _: &cpal::InputCallbackInfo| side.push(data, $conv),
+                on_error,
+                STREAM_TIMEOUT,
+            )
+        };
+    }
+    let stream = match format {
+        SampleFormat::F32 => input!(f32, |s| s),
+        SampleFormat::F64 => input!(f64, |s| s as f32),
+        SampleFormat::I16 => input!(i16, |s| s as f32 / 32_768.0),
+        SampleFormat::I32 => input!(i32, |s| s as f32 / 2_147_483_648.0),
+        SampleFormat::I8 => input!(i8, |s| s as f32 / 128.0),
+        SampleFormat::U8 => input!(u8, |s| (s as f32 - 128.0) / 128.0),
+        SampleFormat::U16 => input!(u16, |s| (s as f32 - 32_768.0) / 32_768.0),
+        SampleFormat::I24 => input!(cpal::I24, |s: cpal::I24| s.inner() as f32 / 8_388_608.0),
+        other => bail!("capture device uses an unsupported sample format ({other})"),
+    };
+    stream.map_err(|e| anyhow!("{e}"))
+}
+
+fn build_playback(
+    device: &cpal::Device,
+    config: StreamConfig,
+    format: SampleFormat,
+    mut side: PlaybackSide,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
+) -> anyhow::Result<cpal::Stream> {
+    // Integer formats are rendered into a float scratch buffer first. It is
+    // sized generously up front; a device asking for even more gets the
+    // block in several pieces rather than an allocation on the audio thread.
+    let mut scratch = vec![0.0f32; 16_384 * config.channels as usize];
+    macro_rules! output {
+        ($t:ty, $conv:expr) => {
+            device.build_output_stream(
+                config,
+                move |data: &mut [$t], _: &cpal::OutputCallbackInfo| {
+                    for piece in data.chunks_mut(scratch.len()) {
+                        let buf = &mut scratch[..piece.len()];
+                        side.render(buf);
+                        for (o, &s) in piece.iter_mut().zip(buf.iter()) {
+                            *o = $conv(s.clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                on_error,
+                STREAM_TIMEOUT,
+            )
+        };
+    }
+    let stream = match format {
+        SampleFormat::F32 => device.build_output_stream(
+            config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| side.render(data),
+            on_error,
+            STREAM_TIMEOUT,
+        ),
+        SampleFormat::F64 => output!(f64, |s: f32| s as f64),
+        SampleFormat::I16 => output!(i16, |s: f32| (s * 32_767.0) as i16),
+        SampleFormat::I32 => output!(i32, |s: f32| (s as f64 * 2_147_483_647.0) as i32),
+        SampleFormat::I8 => output!(i8, |s: f32| (s * 127.0) as i8),
+        SampleFormat::U8 => output!(u8, |s: f32| (s * 127.0 + 128.0) as u8),
+        SampleFormat::U16 => output!(u16, |s: f32| (s * 32_767.0 + 32_768.0) as u16),
+        other => bail!("output device uses an unsupported sample format ({other})"),
+    };
+    stream.map_err(|e| anyhow!("{e}"))
+}
+
+pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyhow::Result<()> {
+    let host = cpal::default_host();
+    let chosen = choose(&host, settings)?;
+
+    // A device that is an output on our side is captured in loopback and
+    // reports its format as an output format.
+    let capture_supported = if chosen.capture.supports_input() {
+        chosen.capture.default_input_config()
+    } else {
+        chosen.capture.default_output_config()
+    }
+    .map_err(|e| anyhow!("\"{}\": {e}", chosen.capture_name))?;
+    let output_supported = chosen
+        .output
+        .default_output_config()
+        .map_err(|e| anyhow!("\"{}\": {e}", chosen.output_name))?;
+
+    let capture_config = stream_config(&capture_supported, settings.buffer_frames);
+    let output_config = stream_config(&output_supported, settings.buffer_frames);
+    let in_channels = capture_config.channels as usize;
+    let out_channels = output_config.channels as usize;
+    if in_channels == 0 || in_channels > sounds_good_dsp::MAX_CHANNELS || out_channels == 0 {
+        bail!("unsupported channel layout ({in_channels} in, {out_channels} out)");
+    }
+
+    let (capture_side, playback_side) = bridge(
+        BridgeConfig {
+            in_rate: capture_config.sample_rate,
+            in_channels,
+            out_rate: output_config.sample_rate,
+            out_channels,
+            safety_ms: settings.safety_ms,
+        },
+        shared.clone(),
+    );
+
+    let failure = Arc::new(Failure::default());
+    let playback = build_playback(
+        &chosen.output,
+        output_config,
+        output_supported.sample_format(),
+        playback_side,
+        failure.callback("playback", shared.clone()),
+    )
+    .with_context(|| format!("opening \"{}\" for playback", chosen.output_name))?;
+    let capture = build_capture(
+        &chosen.capture,
+        capture_config,
+        capture_supported.sample_format(),
+        capture_side,
+        failure.callback("capture", shared.clone()),
+    )
+    .with_context(|| format!("opening \"{}\" for capture", chosen.capture_name))?;
+
+    playback.play().map_err(|e| anyhow!("starting playback: {e}"))?;
+    capture.play().map_err(|e| anyhow!("starting capture: {e}"))?;
+
+    log::info!(
+        "routing \"{}\" ({} Hz, {in_channels} ch) -> \"{}\" ({} Hz, {out_channels} ch)",
+        chosen.capture_name,
+        capture_config.sample_rate,
+        chosen.output_name,
+        output_config.sample_rate
+    );
+    shared.set_status(Status::Running(format!(
+        "{} → {}",
+        chosen.capture_name, chosen.output_name
+    )));
+
+    while !stop.wait(Duration::from_millis(200)) {
+        if failure.flag.load(Relaxed) {
+            let message = failure.message.lock().ok().and_then(|mut m| m.take());
+            bail!(message.unwrap_or_else(|| "an audio device stopped".into()));
+        }
+    }
+    Ok(())
+}

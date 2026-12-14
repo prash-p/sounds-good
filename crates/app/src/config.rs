@@ -1,0 +1,198 @@
+//! Persistent settings.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use sounds_good_dsp::Params;
+
+/// How system audio is routed through the processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    /// The best method for the platform.
+    #[default]
+    Auto,
+    /// Linux: appear as a virtual output device in PipeWire.
+    PipeWire,
+    /// macOS 14.2+: tap all system audio directly, no virtual device needed.
+    Tap,
+    /// Any platform: capture from one device, play on another.
+    Devices,
+}
+
+impl Route {
+    pub fn label(self) -> &'static str {
+        match self {
+            Route::Auto => "Automatic",
+            Route::PipeWire => "PipeWire virtual device",
+            Route::Tap => "System audio tap",
+            Route::Devices => "Between two devices",
+        }
+    }
+}
+
+/// Everything that is remembered between runs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Sound settings.
+    pub params: Params,
+    /// Output volume in dB, 0 or below. Applied after processing.
+    pub volume_db: f32,
+    /// Routing method.
+    pub route: Route,
+    /// Device to capture from (`Devices` route). `None` picks one.
+    pub capture_device: Option<String>,
+    /// Device to play on. `None` follows the system.
+    pub output_device: Option<String>,
+    /// `Devices` route: extra buffering against scheduling jitter, ms.
+    pub safety_ms: f32,
+    /// `Devices` route: requested device buffer in frames; 0 = device default.
+    pub buffer_frames: u32,
+    /// PipeWire route: make the virtual device the default output while the
+    /// app runs, and restore the previous default afterwards.
+    pub make_default: bool,
+    /// Whether routing starts as soon as the app does.
+    pub autostart: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            params: Params::default(),
+            volume_db: 0.0,
+            route: Route::Auto,
+            capture_device: None,
+            output_device: None,
+            safety_ms: 5.0,
+            buffer_frames: 0,
+            make_default: true,
+            autostart: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Forces every value into its valid range.
+    pub fn sanitized(mut self) -> Self {
+        self.params = self.params.sanitized();
+        self.volume_db = if self.volume_db.is_finite() {
+            self.volume_db.clamp(-60.0, 0.0)
+        } else {
+            0.0
+        };
+        self.safety_ms = if self.safety_ms.is_finite() {
+            self.safety_ms.clamp(0.0, 100.0)
+        } else {
+            5.0
+        };
+        self.buffer_frames = self.buffer_frames.min(8192);
+        self
+    }
+
+    /// Where the settings file lives on this system.
+    pub fn path() -> Option<PathBuf> {
+        directories::ProjectDirs::from("", "", "sounds-good")
+            .map(|d| d.config_dir().join("config.toml"))
+    }
+
+    /// Loads the settings, falling back to defaults if there is no file. A
+    /// file that cannot be parsed is reported, not silently replaced.
+    pub fn load() -> anyhow::Result<Self> {
+        let Some(path) = Self::path() else {
+            return Ok(Self::default());
+        };
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &std::path::Path) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text).with_context(|| format!("in {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Ok(toml::from_str::<Self>(text)?.sanitized())
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let Some(path) = Self::path() else {
+            return Ok(());
+        };
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        // Write next to the target and rename, so a crash cannot leave a
+        // half-written file behind.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sounds_good_dsp::Preset;
+
+    #[test]
+    fn round_trips_through_toml() {
+        let mut s = Settings::default();
+        s.params = Params::preset(Preset::Night);
+        s.params.target_lufs = -16.0;
+        s.volume_db = -6.0;
+        s.route = Route::Devices;
+        s.capture_device = Some("WASAPI:{abc}".into());
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert_eq!(Settings::parse(&text).unwrap(), s);
+    }
+
+    #[test]
+    fn missing_fields_take_defaults() {
+        let s = Settings::parse("volume_db = -3.0\n[params]\ncomp_ratio = 5.0\n").unwrap();
+        assert_eq!(s.volume_db, -3.0);
+        assert_eq!(s.params.comp_ratio, 5.0);
+        assert_eq!(s.params.target_lufs, Params::default().target_lufs);
+        assert_eq!(s.route, Route::Auto);
+        assert_eq!(Settings::parse("").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        let s = Settings::parse("volume_db = 12.0\nsafety_ms = -1.0\n[params]\ncomp_ratio = 0.1\n")
+            .unwrap();
+        assert_eq!(s.volume_db, 0.0);
+        assert_eq!(s.safety_ms, 0.0);
+        assert_eq!(s.params.comp_ratio, 1.0);
+    }
+
+    #[test]
+    fn garbage_is_an_error() {
+        assert!(Settings::parse("volume_db = \"loud\"").is_err());
+        assert!(Settings::parse("not toml at all [").is_err());
+    }
+
+    #[test]
+    fn save_and_load_file() {
+        let dir = std::env::temp_dir().join(format!("sounds-good-test-{}", std::process::id()));
+        let path = dir.join("nested").join("config.toml");
+        let mut s = Settings::default();
+        s.volume_db = -9.0;
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap(), s);
+        assert_eq!(
+            Settings::load_from(&dir.join("absent.toml")).unwrap(),
+            Settings::default()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

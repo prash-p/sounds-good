@@ -1,1 +1,240 @@
-fn main() {}
+//! Sounds Good: evens out the volume of whatever your computer is playing.
+
+// Without this, Windows opens a console window next to the GUI.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod backend;
+mod bridge;
+mod config;
+mod engine;
+mod gui;
+mod offline;
+mod shared;
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use clap::{Parser, Subcommand};
+use sounds_good_dsp::{Params, Preset};
+
+use config::{Route, Settings};
+use engine::Engine;
+use shared::{Shared, Status};
+
+#[derive(Parser)]
+#[command(
+    name = "sounds-good",
+    version,
+    about = "Evens out the volume of whatever your computer is playing",
+    long_about = "Evens out the volume of whatever your computer is playing: quiet dialogue \
+                  comes up, loud scenes come down.\n\nRun without arguments for the window."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Route and process system audio without a window, until Ctrl-C
+    Run(RunArgs),
+    /// List the routes and devices available on this system
+    Devices,
+    /// Process a WAV file and report what changed
+    Process {
+        /// File to read
+        input: PathBuf,
+        /// File to write
+        output: PathBuf,
+        /// Preset to use: gentle, movie or night [default: saved settings]
+        #[arg(long)]
+        preset: Option<String>,
+    },
+    /// Print the location of the settings file
+    ConfigPath,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Preset to use: gentle, movie or night [default: saved settings]
+    #[arg(long)]
+    preset: Option<String>,
+    /// Routing method: auto, pipewire, tap or devices [default: saved settings]
+    #[arg(long)]
+    route: Option<String>,
+    /// Device to capture from (an id from `sounds-good devices`)
+    #[arg(long)]
+    capture: Option<String>,
+    /// Device to play on (an id from `sounds-good devices`)
+    #[arg(long)]
+    output: Option<String>,
+    /// Do not print the live meter line
+    #[arg(long)]
+    quiet: bool,
+}
+
+fn parse_preset(name: &str) -> anyhow::Result<Preset> {
+    Preset::from_name(name).with_context(|| format!("unknown preset \"{name}\" (gentle, movie, night)"))
+}
+
+fn parse_route(name: &str) -> anyhow::Result<Route> {
+    Ok(match name.to_lowercase().as_str() {
+        "auto" => Route::Auto,
+        "pipewire" => Route::PipeWire,
+        "tap" => Route::Tap,
+        "devices" => Route::Devices,
+        other => bail!("unknown route \"{other}\" (auto, pipewire, tap, devices)"),
+    })
+}
+
+fn load_settings() -> Settings {
+    Settings::load().unwrap_or_else(|e| {
+        eprintln!("warning: ignoring settings file: {e:#}");
+        Settings::default()
+    })
+}
+
+fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    match Cli::parse().command {
+        None => gui::run(load_settings()),
+        Some(Command::Run(args)) => run_headless(args),
+        Some(Command::Devices) => list_devices(),
+        Some(Command::Process { input, output, preset }) => process_file(input, output, preset),
+        Some(Command::ConfigPath) => {
+            match Settings::path() {
+                Some(path) => println!("{}", path.display()),
+                None => bail!("no settings directory on this system"),
+            }
+            Ok(())
+        }
+    }
+}
+
+fn process_file(input: PathBuf, output: PathBuf, preset: Option<String>) -> anyhow::Result<()> {
+    let mut params = load_settings().params;
+    if let Some(name) = preset {
+        params.apply_preset(parse_preset(&name)?);
+    }
+    params.enabled = true;
+    let outcome = offline::process_file(&input, &output, &params)?;
+    let label = params.matching_preset().map(|p| p.name()).unwrap_or("Custom");
+    println!("preset            {label}");
+    println!("                  {:>10} {:>10}", "before", "after");
+    println!(
+        "loudness (LUFS)   {:>10.1} {:>10.1}",
+        outcome.before.integrated_lufs, outcome.after.integrated_lufs
+    );
+    println!(
+        "range (LU)        {:>10.1} {:>10.1}",
+        outcome.before.range_lu, outcome.after.range_lu
+    );
+    println!(
+        "peak (dBFS)       {:>10.1} {:>10.1}",
+        sounds_good_dsp::lin_to_db(outcome.before.sample_peak),
+        sounds_good_dsp::lin_to_db(outcome.after.sample_peak)
+    );
+    println!(
+        "{:.1} s of audio processed {:.0}x faster than real time",
+        outcome.seconds, outcome.speed
+    );
+    Ok(())
+}
+
+fn list_devices() -> anyhow::Result<()> {
+    let routes = backend::available_routes();
+    println!("Routes on this system (first is used for \"auto\"):");
+    for route in &routes {
+        println!("  {}", route.label());
+    }
+    for route in routes {
+        println!("\n{}", route.label());
+        match backend::list_devices(route) {
+            Ok(list) => {
+                let print = |title: &str, devices: &[backend::DeviceInfo]| {
+                    if devices.is_empty() {
+                        return;
+                    }
+                    println!("  {title}:");
+                    for d in devices {
+                        let mark = if d.is_default { " (system default)" } else { "" };
+                        println!("    {}{mark}\n      id: {}", d.name, d.id);
+                    }
+                };
+                print("play on", &list.outputs);
+                print("capture from", &list.captures);
+            }
+            Err(e) => println!("  unavailable: {e:#}"),
+        }
+    }
+    Ok(())
+}
+
+fn run_headless(args: RunArgs) -> anyhow::Result<()> {
+    let mut settings = load_settings();
+    if let Some(name) = &args.preset {
+        settings.params.apply_preset(parse_preset(name)?);
+    }
+    if let Some(name) = &args.route {
+        settings.route = parse_route(name)?;
+    }
+    if args.capture.is_some() {
+        settings.capture_device = args.capture.clone();
+    }
+    if args.output.is_some() {
+        settings.output_device = args.output.clone();
+    }
+    settings.params.enabled = true;
+
+    let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
+    let mut engine = Engine::new(shared.clone());
+
+    let (quit_tx, quit_rx) = std::sync::mpsc::channel();
+    ctrlc::set_handler(move || {
+        let _ = quit_tx.send(());
+    })
+    .context("installing the Ctrl-C handler")?;
+
+    engine.start(settings);
+    let mut last_status = Status::Stopped;
+    loop {
+        match quit_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let status = shared.status();
+        if status != last_status {
+            match &status {
+                Status::Running(route) => eprintln!("\nrunning: {route}"),
+                Status::Error(message) => eprintln!("\nerror: {message} (retrying)"),
+                Status::Starting | Status::Stopped => {}
+            }
+            last_status = status;
+        }
+        if !args.quiet && matches!(last_status, Status::Running(_)) {
+            let m = shared.meters();
+            eprint!(
+                "\rin {:>6.1} LUFS  out {:>6.1} LUFS  leveler {:>+5.1} dB  comp {:>5.1} dB  limiter {:>5.1} dB  \
+                 delay {:>4.1} ms  dropouts {}   ",
+                m.input_lufs.max(-99.9),
+                m.output_lufs.max(-99.9),
+                m.leveler_gain_db,
+                m.compressor_gain_db,
+                m.limiter_gain_db,
+                shared.latency_us.load(Relaxed) as f32 / 1000.0,
+                shared.dropouts.load(Relaxed),
+            );
+        }
+    }
+    eprintln!("\nstopping");
+    engine.stop();
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn default_params() -> Params {
+    Params::default()
+}
