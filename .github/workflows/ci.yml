@@ -73,6 +73,9 @@ jobs:
           ./target/release/sounds-good.exe devices
       - name: Install a virtual audio cable
         uses: LABSN/sound-ci-helpers@v1
+      - name: Turn the virtual cable up
+        shell: powershell
+        run: tests/e2e/windows-volume.ps1
       - name: End-to-end test through the virtual cable
         shell: bash
         run: |
