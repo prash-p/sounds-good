@@ -6,6 +6,7 @@
 mod backend;
 mod bridge;
 mod config;
+mod diagnostics;
 mod engine;
 mod gui;
 mod offline;
@@ -55,6 +56,13 @@ enum Command {
     },
     /// Print the location of the settings file
     ConfigPath,
+    /// Print a report to attach when something is wrong: system, route,
+    /// devices, settings and log
+    Diagnostics {
+        /// Start the route for this many seconds first, to report how it runs
+        #[arg(long, value_name = "SECONDS")]
+        run: Option<f32>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -110,7 +118,7 @@ fn load_settings() -> Settings {
 }
 
 fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    diagnostics::init_logging();
     match Cli::parse().command {
         None => {
             detach_own_console();
@@ -119,6 +127,10 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Run(args)) => run_headless(args),
         Some(Command::Devices) => list_devices(),
         Some(Command::Process { input, output, preset }) => process_file(input, output, preset),
+        Some(Command::Diagnostics { run }) => {
+            print_diagnostics(run);
+            Ok(())
+        }
         Some(Command::ConfigPath) => {
             match Settings::path() {
                 Some(path) => println!("{}", path.display()),
@@ -182,32 +194,25 @@ fn process_file(input: PathBuf, output: PathBuf, preset: Option<String>) -> anyh
 }
 
 fn list_devices() -> anyhow::Result<()> {
-    let routes = backend::available_routes();
-    println!("Routes on this system (first is used for \"auto\"):");
-    for route in &routes {
-        println!("  {}", route.label());
-    }
-    for route in routes {
-        println!("\n{}", route.label());
-        match backend::list_devices(route) {
-            Ok(list) => {
-                let print = |title: &str, devices: &[backend::DeviceInfo]| {
-                    if devices.is_empty() {
-                        return;
-                    }
-                    println!("  {title}:");
-                    for d in devices {
-                        let mark = if d.is_default { " (system default)" } else { "" };
-                        println!("    {}{mark}\n      id: {}", d.name, d.id);
-                    }
-                };
-                print("play on", &list.outputs);
-                print("capture from", &list.captures);
-            }
-            Err(e) => println!("  unavailable: {e:#}"),
-        }
-    }
+    print!("{}", diagnostics::devices_text());
     Ok(())
+}
+
+fn print_diagnostics(run: Option<f32>) {
+    let settings = load_settings();
+    let Some(seconds) = run.filter(|s| *s > 0.0) else {
+        println!("{}", diagnostics::report(&settings, None));
+        return;
+    };
+    eprintln!("running the route for {seconds} s…");
+    let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
+    let mut engine = Engine::new(shared.clone());
+    engine.start(settings.clone());
+    std::thread::sleep(Duration::from_secs_f32(seconds));
+    // Taken while it still runs; stopping clears the stream facts.
+    let report = diagnostics::report(&settings, Some(&shared));
+    engine.stop();
+    println!("{report}");
 }
 
 fn run_headless(args: RunArgs) -> anyhow::Result<()> {

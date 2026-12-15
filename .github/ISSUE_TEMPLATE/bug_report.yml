@@ -1,0 +1,43 @@
+name: Something is wrong
+description: No sound, crackling, the wrong device, lip-sync off, a crash, settings that do not stick…
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting it. The diagnostics below save a lot of back and forth:
+        in the Sounds Good window open **Help › Copy diagnostics** and paste them at the end,
+        or run `sounds-good diagnostics --run 10` in a terminal while the problem happens.
+        Look them over before posting: device names can contain your name.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you heard or saw, and how often it happens.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Linux
+        - macOS
+        - Windows
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: How the sound gets to you
+      description: The route and the devices, in your own words.
+      placeholder: "e.g. VB-CABLE to the Realtek speakers; BlackHole to AirPods; PipeWire to HDMI on the TV"
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: From Help › Copy diagnostics, or `sounds-good diagnostics --run 10`.
