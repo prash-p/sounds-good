@@ -188,6 +188,9 @@ sounds-good devices            list the routes and devices on this system
 sounds-good process IN.wav OUT.wav [--preset NAME]
                                process a file and report loudness, range and peak before and after
 sounds-good config-path        print where the settings file is
+sounds-good diagnostics [--run SECONDS]
+                               print a report to attach when something is wrong; with --run,
+                               start the route first and report how it runs
 ```
 
 `--bypass` passes the sound through unprocessed, which is what the delay measurements use.
@@ -247,6 +250,11 @@ The macOS route follows the construction used by other pass-through tools
 [AudioCap](https://github.com/insidegui/AudioCap)). If something is off on either system,
 `sounds-good run` with `RUST_LOG=debug` shows where it stops.
 
+**Help wanted: try it on your computer.** Every report from a real Mac or PC, whether it works or
+not, fills in what is missing above. There is a short form for it:
+[Tried it on my computer](https://github.com/prash-p/sounds-good/issues/new?template=hardware_report.yml)
+(also under *Help* in the window).
+
 ### What would make Windows and macOS as fast as Linux
 
 On Linux the program sits *inside* the audio system's own processing cycle. The equivalent on
@@ -257,6 +265,12 @@ look-ahead. Both are system components that have to be installed with administra
 to be done properly, signed; neither is part of this version.
 
 ## If something is wrong
+
+To report a problem, open *Help › Copy diagnostics* in the window (or run
+`sounds-good diagnostics --run 10` while it happens) and paste the result into
+[a new issue](https://github.com/prash-p/sounds-good/issues/new?template=bug_report.yml). It lists
+the system, the route, the devices, the settings and the recent log, and nothing else; look it
+over before posting, since device names can contain your name. Common problems first:
 
 - **No sound at all (macOS).** The permission is missing; see above. Quitting the program brings
   the normal sound back.

@@ -1,0 +1,79 @@
+name: Tried it on my computer
+description: How Sounds Good works on your real hardware, good or bad. This is how Windows and macOS get tested.
+labels: [hardware report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        So far Sounds Good has only been tested end to end on Linux and on GitHub's virtual Mac
+        and Windows machines; nobody has listened to it on a physical Mac or PC. A report that it
+        works is as useful as one that it does not.
+
+        For the diagnostics: **Help › Copy diagnostics** in the window, with something playing.
+        Look them over before posting: device names can contain your name.
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Computer and system version
+      placeholder: "e.g. MacBook Air M2, macOS 15.2; Dell XPS 13, Windows 11 24H2"
+    validations:
+      required: true
+  - type: dropdown
+    id: route
+    attributes:
+      label: Route
+      options:
+        - "macOS: system audio tap (nothing installed)"
+        - "macOS: through BlackHole"
+        - "Windows: through VB-CABLE"
+        - "Linux: PipeWire virtual device"
+        - Something else (say below)
+    validations:
+      required: true
+  - type: input
+    id: output
+    attributes:
+      label: What you listened on
+      placeholder: "e.g. built-in speakers, AirPods Pro, HDMI to a TV, USB DAC with headphones"
+  - type: checkboxes
+    id: worked
+    attributes:
+      label: What worked
+      description: Tick what you tried and found fine; leave the rest.
+      options:
+        - label: Sound comes through without crackling or dropouts
+        - label: Quiet dialogue is easier to hear
+        - label: Loud scenes no longer jump out
+        - label: The volume keys work as a volume control
+        - label: Lips and sound match in a video
+        - label: Switching the output device (plugging in headphones, say) works
+        - label: It keeps working after sleep and wake
+        - label: Quitting brings the normal sound back
+  - type: dropdown
+    id: lipsync
+    attributes:
+      label: Lip-sync
+      options:
+        - Looks right
+        - Slightly off
+        - Clearly off
+        - Did not check
+  - type: textarea
+    id: impressions
+    attributes:
+      label: How it sounds, and anything that went wrong
+      description: Which preset, what you watched or played, what you liked and what you did not.
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics

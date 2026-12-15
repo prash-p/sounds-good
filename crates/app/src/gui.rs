@@ -11,6 +11,7 @@ use sounds_good_dsp::{Meters, Preset};
 
 use crate::backend::{self, DeviceInfo, DeviceList};
 use crate::config::{Route, Settings};
+use crate::diagnostics;
 use crate::engine::Engine;
 use crate::shared::{Shared, Status};
 
@@ -20,6 +21,8 @@ const HISTORY: Duration = Duration::from_secs(30);
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
 /// Settings are written this long after the last change.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// How long "Copied" stays up after copying the diagnostics.
+const COPIED_NOTICE: Duration = Duration::from_secs(8);
 /// No audio blocks for this long means nothing is playing.
 const IDLE_AFTER: Duration = Duration::from_millis(400);
 /// Loudness range of the graph, LUFS.
@@ -114,6 +117,8 @@ struct App {
     devices: Option<Result<DeviceList, String>>,
     unsaved_since: Option<Instant>,
     save_error: Option<String>,
+    /// When the diagnostics were last copied, to say so for a while.
+    copied_at: Option<Instant>,
 }
 
 impl App {
@@ -134,6 +139,7 @@ impl App {
             devices: None,
             unsaved_since: None,
             save_error: None,
+            copied_at: None,
         }
     }
 
@@ -673,6 +679,42 @@ impl App {
     }
 }
 
+impl App {
+    fn help(&mut self, ui: &mut egui::Ui) {
+        let repository = env!("CARGO_PKG_REPOSITORY");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Copy diagnostics")
+                .on_hover_text("Puts a report of the system, the route, the devices, the settings and the recent log on the clipboard")
+                .clicked()
+            {
+                let report = diagnostics::report(&self.settings, Some(&self.shared));
+                ui.ctx().copy_text(report);
+                self.copied_at = Some(Instant::now());
+            }
+            if self.copied_at.is_some_and(|t| t.elapsed() < COPIED_NOTICE) {
+                ui.colored_label(OK_COLOR, "Copied");
+            }
+        });
+        ui.weak(
+            "Paste it into your report. Look it over first: the names of your devices are in it, \
+             and those can contain your name.",
+        );
+        ui.add_space(4.0);
+        ui.hyperlink_to(
+            "Report a problem",
+            format!("{repository}/issues/new?template=bug_report.yml"),
+        );
+        ui.hyperlink_to(
+            "Tell us how it works on your computer",
+            format!("{repository}/issues/new?template=hardware_report.yml"),
+        )
+        .on_hover_text("It has not been tried on many real computers yet; every report helps");
+        ui.add_space(4.0);
+        ui.weak(format!("Sounds Good {}", env!("CARGO_PKG_VERSION")));
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.tick();
@@ -694,6 +736,7 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 egui::CollapsingHeader::new("Fine tuning").show(ui, |ui| self.advanced(ui));
                 egui::CollapsingHeader::new("Devices and routing").show(ui, |ui| self.routing(ui));
+                egui::CollapsingHeader::new("Help").show(ui, |ui| self.help(ui));
                 if let Some(error) = &self.save_error {
                     ui.add_space(6.0);
                     ui.colored_label(ERROR_COLOR, format!("Could not save settings: {error}"));
