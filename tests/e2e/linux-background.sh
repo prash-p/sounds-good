@@ -17,7 +17,7 @@
 # Needs: xvfb, openbox, wmctrl, xdotool, libglib2.0-bin (gdbus), python3,
 # and what tests/e2e/linux-pipewire.sh needs.
 # Usage: tests/e2e/linux-background.sh [path/to/sounds-good]
-set -euo pipefail
+set -Eeuo pipefail
 
 BIN=$(realpath "${1:-target/release/sounds-good}")
 [ -x "$BIN" ] || { echo "binary not found: $BIN (build with cargo build --release)"; exit 2; }
@@ -46,6 +46,7 @@ cleanup() {
     rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'fail "line $LINENO: $BASH_COMMAND"' ERR
 
 start() { # start NAME COMMAND...
     local name=$1; shift
@@ -67,9 +68,14 @@ wait_for() { # wait_for DESCRIPTION COMMAND...
 }
 ok() { echo "ok: $*"; }
 
-window() { xdotool search --name '^Sounds Good$' 2>/dev/null | head -n 1; }
-has_window() { [ -n "$(window)" ]; }
-no_window() { [ -z "$(window)" ]; }
+# A window counts once the window manager has taken it on (and can close it).
+has_window() { wmctrl -l | grep -q ' Sounds Good$'; }
+no_window() { ! has_window; }
+close_window() {
+    wait_for "the window manager to know the window" has_window
+    wmctrl -c 'Sounds Good' || fail "could not ask the window to close"
+    wait_for "the window to close" no_window
+}
 running() { kill -0 "$APP" 2>/dev/null; }
 stopped() { ! running; }
 default_is() { pactl get-default-sink | grep -qx "$1"; }
@@ -128,8 +134,7 @@ wait_for "the window" has_window
 wait_for "Sounds Good to become the default" default_is sounds-good
 ok "window open, processing"
 
-wmctrl -c 'Sounds Good'
-wait_for "the window to close" no_window
+close_window
 sleep 1
 running || fail "closing the window quit the program"
 default_is sounds-good || fail "closing the window stopped the processing"
@@ -151,8 +156,7 @@ click "Processing on"
 wait_for "the icon to say Night" tooltip_is "On: Night"
 ok "the menu switches the processing and the preset"
 
-wmctrl -c 'Sounds Good'
-wait_for "the window to close" no_window
+close_window
 click "Gentle"
 wait_for "the icon to say Gentle" tooltip_is "On: Gentle"
 wait_for "the preset to be saved" grep -q 'comp_ratio = 2.0' "$SETTINGS"
@@ -184,7 +188,8 @@ grep -qx 'keep_running = false' "$SETTINGS" || fail "keep_running is not in the 
 launch app-quit
 wait_for "the window" has_window
 wait_for "Sounds Good to become the default" default_is sounds-good
-wmctrl -c 'Sounds Good'
+wait_for "the window manager to know the window" has_window
+wmctrl -c 'Sounds Good' || fail "could not ask the window to close"
 wait_for "closing to quit" stopped
 wait_for "the previous default to come back" default_is fake_speakers
 ok "with keep_running = false, closing the window quits"
