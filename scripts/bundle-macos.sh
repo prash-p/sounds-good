@@ -5,7 +5,7 @@
 #
 # The bundle is signed ad hoc (no Apple developer account involved), which is
 # enough to run it on the Mac that built it. A downloaded copy has to be
-# allowed once: right-click the app, choose Open, confirm.
+# allowed once (see the README); scripts/sign-macos.sh signs it properly.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

@@ -5,6 +5,7 @@
 use sounds_good_dsp::Preset;
 
 use crate::background::{Command, Remote};
+use crate::icon::{icon_rgba, OFF_COLOR, ON_COLOR};
 
 /// What the icon and its menu show.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,44 +15,6 @@ pub struct TrayState {
     pub preset: Option<Preset>,
     /// One line on how things are going.
     pub status: String,
-}
-
-const ON_COLOR: [u8; 3] = [32, 160, 140];
-const OFF_COLOR: [u8; 3] = [140, 140, 150];
-
-/// Draws the icon, `size` pixels square, as RGBA: five bars of a level meter.
-pub fn icon_rgba(size: u32, color: [u8; 3], opacity: f32) -> Vec<u8> {
-    const HEIGHTS: [f32; 5] = [0.42, 0.72, 0.96, 0.72, 0.42];
-    const MARGIN: f32 = 0.1;
-    const SUB: u32 = 4; // samples per pixel side, for smooth edges
-    let bar = (1.0 - 2.0 * MARGIN) / (HEIGHTS.len() as f32 + (HEIGHTS.len() - 1) as f32 * 0.6);
-    let radius = bar / 2.0;
-    let inside = |x: f32, y: f32| {
-        HEIGHTS.iter().enumerate().any(|(i, height)| {
-            let center = MARGIN + radius + i as f32 * bar * 1.6;
-            let half = height * (0.5 - MARGIN) - radius;
-            let dy = ((y - 0.5).abs() - half).max(0.0);
-            let dx = x - center;
-            dx * dx + dy * dy <= radius * radius
-        })
-    };
-    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
-    for py in 0..size {
-        for px in 0..size {
-            let mut hits = 0;
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let x = (px as f32 + (sx as f32 + 0.5) / SUB as f32) / size as f32;
-                    let y = (py as f32 + (sy as f32 + 0.5) / SUB as f32) / size as f32;
-                    hits += u32::from(inside(x, y));
-                }
-            }
-            let alpha = hits as f32 / (SUB * SUB) as f32 * opacity;
-            rgba.extend_from_slice(&color);
-            rgba.push((alpha * 255.0).round() as u8);
-        }
-    }
-    rgba
 }
 
 /// The window's icon, in the colours of the app.
@@ -423,42 +386,6 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn alpha_at(rgba: &[u8], size: u32, x: u32, y: u32) -> u8 {
-        rgba[((y * size + x) * 4 + 3) as usize]
-    }
-
-    #[test]
-    fn the_icon_is_bars_on_a_clear_background() {
-        let size = 32;
-        let rgba = icon_rgba(size, ON_COLOR, 1.0);
-        assert_eq!(rgba.len(), (size * size * 4) as usize);
-        // Corners are clear, the middle of the tallest bar is solid.
-        assert_eq!(alpha_at(&rgba, size, 0, 0), 0);
-        assert_eq!(alpha_at(&rgba, size, size - 1, size - 1), 0);
-        assert_eq!(alpha_at(&rgba, size, size / 2, size / 2), 255);
-        // The tallest bar reaches higher than the outer ones.
-        let solid_rows = |x: u32| (0..size).filter(|&y| alpha_at(&rgba, size, x, y) > 128).count();
-        let outer = (0..size / 4).map(solid_rows).max().unwrap();
-        assert!(solid_rows(size / 2) > outer + 6);
-        // Mirror image left to right.
-        for y in 0..size {
-            for x in 0..size {
-                let a = alpha_at(&rgba, size, x, y) as i32;
-                let b = alpha_at(&rgba, size, size - 1 - x, y) as i32;
-                assert!((a - b).abs() <= 1, "({x}, {y}): {a} vs {b}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_dimmed_icon_keeps_its_shape() {
-        let full = icon_rgba(18, [0, 0, 0], 1.0);
-        let dim = icon_rgba(18, [0, 0, 0], 0.5);
-        for (a, b) in full.chunks_exact(4).zip(dim.chunks_exact(4)) {
-            assert!((a[3] as f32 * 0.5 - b[3] as f32).abs() <= 1.0);
-        }
-    }
 
     #[test]
     fn menu_names_lead_back_to_presets() {

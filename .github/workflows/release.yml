@@ -28,7 +28,15 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # SignPath fetches the unsigned Windows build from the run's artifacts.
+      actions: read
+    env:
+      # Signing happens once its secrets are set up; see docs/signing.md.
+      APPLE_SIGNING: ${{ secrets.MACOS_SIGNING_IDENTITY != '' && secrets.MACOS_CERTIFICATE_P12_BASE64 != '' }}
+      SIGNPATH_SIGNING: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,11 +81,49 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked
+          ./target/release/sounds-good.exe --version
+
+      - name: Upload the unsigned program for signing (Windows)
+        id: unsigned
+        if: matrix.kind == 'windows' && env.SIGNPATH_SIGNING == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-${{ env.STEM }}
+          path: target/release/sounds-good.exe
+          if-no-files-found: error
+      - name: Sign (Windows, SignPath)
+        if: matrix.kind == 'windows' && env.SIGNPATH_SIGNING == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'sounds-good' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          # A release signing request may wait for someone to approve it.
+          wait-for-completion-timeout-in-seconds: 2400
+          output-artifact-directory: signed
+      - name: Check the signature (Windows)
+        if: matrix.kind == 'windows' && env.SIGNPATH_SIGNING == 'true'
+        shell: pwsh
+        run: |
+          Copy-Item signed/sounds-good.exe target/release/sounds-good.exe -Force
+          $signature = Get-AuthenticodeSignature target/release/sounds-good.exe
+          $signature | Format-List Status, StatusMessage, SignerCertificate
+          if ($signature.Status -ne 'Valid') { throw "the program is not validly signed" }
+          ./target/release/sounds-good.exe --version
+      - name: Package (Windows)
+        if: matrix.kind == 'windows'
+        shell: bash
+        run: |
+          if [ "$SIGNPATH_SIGNING" != true ]; then
+            echo "::notice::The Windows program is not signed: SIGNPATH_API_TOKEN or SIGNPATH_ORGANIZATION_ID is not set (docs/signing.md)."
+          fi
           mkdir "$STEM"
           cp target/release/sounds-good.exe README.md LICENSE "$STEM/"
           7z a -tzip "$STEM.zip" "$STEM" > /dev/null
           echo "FILE=$STEM.zip" >> "$GITHUB_ENV"
-          ./target/release/sounds-good.exe --version
 
       - name: Build (macOS)
         if: matrix.kind == 'macos'
@@ -91,6 +137,23 @@ jobs:
             target/x86_64-apple-darwin/release/sounds-good
           lipo -info target/universal/sounds-good
           BINARY=target/universal/sounds-good scripts/bundle-macos.sh target/universal
+
+      - name: Sign and notarize (macOS)
+        if: matrix.kind == 'macos' && env.APPLE_SIGNING == 'true'
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: scripts/sign-macos.sh "target/universal/Sounds Good.app"
+      - name: Package (macOS)
+        if: matrix.kind == 'macos'
+        run: |
+          if [ "$APPLE_SIGNING" != true ]; then
+            echo "::notice::The macOS app is only signed ad hoc: MACOS_SIGNING_IDENTITY or MACOS_CERTIFICATE_P12_BASE64 is not set (docs/signing.md)."
+          fi
           mkdir "$STEM"
           ditto "target/universal/Sounds Good.app" "$STEM/Sounds Good.app"
           cp README.md LICENSE "$STEM/"

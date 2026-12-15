@@ -22,6 +22,10 @@ ctrlc = { version = "3", features = ["termination"] }
 cpal = { version = "0.18", features = ["realtime"] }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "x11", "wayland"] }
 
+[build-dependencies]
+# Icon, name and version of the Windows program (only used when building on Windows).
+winresource = { version = "0.1", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 # Already used by the audio library; for reading the system volume.
 windows = { version = "0.62", features = [
