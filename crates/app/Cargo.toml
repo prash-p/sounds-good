@@ -35,11 +35,17 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
 ] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # The icon in the notification area (Windows) and the menu bar (macOS).
 tray-icon = { version = "0.28", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# The local time of day, for automatic presets.
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = { version = "0.10", features = ["v0_3_44"] }
@@ -52,5 +58,5 @@ objc2-foundation = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-audio = "0.3"
 objc2-core-audio-types = "0.3"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication"] }
 

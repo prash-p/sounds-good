@@ -13,6 +13,7 @@ mod gui;
 mod icon;
 mod login;
 mod offline;
+mod profiles;
 mod shared;
 mod tray;
 

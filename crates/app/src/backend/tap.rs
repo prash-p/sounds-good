@@ -37,6 +37,7 @@ use anyhow::{anyhow, bail};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::AnyThread;
+use objc2_app_kit::NSRunningApplication;
 use objc2_core_audio::{
     kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceIsStackedKey, kAudioAggregateDeviceMainSubDeviceKey,
     kAudioAggregateDeviceNameKey, kAudioAggregateDeviceSubDeviceListKey, kAudioAggregateDeviceTapAutoStartKey,
@@ -49,9 +50,10 @@ use objc2_core_audio::{
     kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices, kAudioHardwarePropertyProcessObjectList,
     kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput,
-    kAudioObjectSystemObject, kAudioProcessPropertyPID, kAudioStreamPropertyLatency, kAudioSubDeviceUIDKey,
-    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyDescription, kAudioTapPropertyFormat,
-    AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
+    kAudioObjectSystemObject, kAudioProcessPropertyBundleID, kAudioProcessPropertyIsRunningOutput,
+    kAudioProcessPropertyPID, kAudioStreamPropertyLatency, kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey,
+    kAudioSubTapUIDKey, kAudioTapPropertyDescription, kAudioTapPropertyFormat, AudioDeviceCreateIOProcID,
+    AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
     AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice,
     AudioHardwareDestroyProcessTap, AudioHardwareIOProcStreamUsage, AudioObjectGetPropertyData,
     AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
@@ -458,6 +460,51 @@ fn own_process_object() -> anyhow::Result<AudioObjectID> {
             owner == Ok(pid)
         })
         .ok_or_else(|| anyhow!("the audio system does not know this process yet"))
+}
+
+/// The apps playing sound now, by the name the Dock shows for them (or the
+/// bundle identifier of a helper that has none). Web browsers play through
+/// helper processes, which are named after them ("Google Chrome Helper").
+pub fn playing_apps() -> Option<Vec<String>> {
+    // SAFETY: an array of object ids.
+    let processes = unsafe {
+        get_list::<AudioObjectID>(
+            SYSTEM,
+            kAudioHardwarePropertyProcessObjectList,
+            kAudioObjectPropertyScopeGlobal,
+        )
+    }
+    .ok()?;
+    let me = std::process::id() as i32;
+    let mut apps = Vec::new();
+    for object in processes {
+        // SAFETY: the property is a `u32` flag.
+        let playing = unsafe {
+            get::<u32>(
+                object,
+                kAudioProcessPropertyIsRunningOutput,
+                kAudioObjectPropertyScopeGlobal,
+            )
+        };
+        if playing.unwrap_or(0) == 0 {
+            continue;
+        }
+        // SAFETY: the property is a pid.
+        let Ok(pid) = (unsafe { get::<i32>(object, kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal) }) else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let name = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .and_then(|app| app.localizedName())
+            .map(|name| name.to_string())
+            .or_else(|| get_string(object, kAudioProcessPropertyBundleID));
+        if let Some(name) = name {
+            super::apps::add(&mut apps, name);
+        }
+    }
+    Some(apps)
 }
 
 fn key(name: &CStr) -> Retained<NSString> {
@@ -950,14 +997,20 @@ fn run_once(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyh
         "Processing everything played on {}",
         device.name
     )));
+    shared.set_output_name(&device.name);
 
     // Watch for the things that need a fresh set-up. Polling a few
     // properties is cheap and needs no callbacks into this thread.
     let mut last_blocks = shared.blocks.load(Relaxed);
     let mut idle_polls = 0u32;
+    let mut polls = 0u32;
     loop {
         if stop.wait(Duration::from_millis(250)) {
             return Ok(Ended::Stopped);
+        }
+        polls = polls.wrapping_add(1);
+        if polls % 4 == 0 && shared.apps_wanted.load(Relaxed) {
+            shared.set_playing_apps(playing_apps());
         }
         if !is_alive(device.id) || !is_alive(session.aggregate) {
             return Ok(Ended::Changed("the output device went away"));

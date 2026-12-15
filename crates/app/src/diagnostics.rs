@@ -252,13 +252,37 @@ fn report_with(settings: &Settings, live: Option<&Shared>, devices: &str) -> Str
                     source_volume_text(shared.source_volume())
                 );
             }
+            let in_force = shared.params();
+            let _ = writeln!(
+                out,
+                "- **Settings in force:** {}{}",
+                in_force.matching_preset().map_or("custom", |p| p.name()),
+                if in_force.enabled { "" } else { ", switched off" }
+            );
+            let whereabouts = shared.whereabouts();
+            if let Some(output) = &whereabouts.output {
+                let _ = writeln!(out, "- **Playing on:** {output}");
+            }
+            if let Some(apps) = &whereabouts.apps {
+                let _ = writeln!(
+                    out,
+                    "- **Apps playing:** {}",
+                    if apps.is_empty() {
+                        "none".to_string()
+                    } else {
+                        apps.join(", ")
+                    }
+                );
+            }
             let m = shared.meters();
             let _ = writeln!(
                 out,
-                "- **Meters:** in {:.1} LUFS, out {:.1} LUFS, leveler {:+.1} dB, compressor {:.1} dB, \
-                 limiter {:.1} dB",
+                "- **Meters:** in {:.1} LUFS, out {:.1} LUFS, speech {}, dialogue {:+.1} dB, leveler {:+.1} dB, \
+                 compressor {:.1} dB, limiter {:.1} dB",
                 m.input_lufs.max(-99.9),
                 m.output_lufs.max(-99.9),
+                if m.speech { "yes" } else { "no" },
+                m.dialogue_boost_db,
                 m.leveler_gain_db,
                 m.compressor_gain_db,
                 m.limiter_gain_db
@@ -323,8 +347,14 @@ mod tests {
             route: Route::Devices,
             ..Settings::default()
         };
+        shared.set_params(&Params::preset(sounds_good_dsp::Preset::Night));
+        shared.set_output_name("Speakers");
+        shared.set_playing_apps(Some(vec!["Firefox".into(), "Spotify".into()]));
         let text = report_with(&settings, Some(&shared), DEVICES);
         assert!(text.contains("**Status:** running: Testing"), "{text}");
+        assert!(text.contains("**Settings in force:** Night\n"), "{text}");
+        assert!(text.contains("**Playing on:** Speakers"), "{text}");
+        assert!(text.contains("**Apps playing:** Firefox, Spotify"), "{text}");
         assert!(text.contains("48.0 kHz, 2 channels"), "{text}");
         assert!(text.contains("3 dropouts"), "{text}");
         assert!(text.contains("-6.0 dB, divided out"), "{text}");

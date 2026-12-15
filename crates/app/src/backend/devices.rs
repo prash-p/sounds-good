@@ -210,6 +210,10 @@ const VOLUME_POLL: Duration = Duration::from_millis(25);
 /// the sound reaches us (the default output may change).
 const UPSTREAM_CHECK: Duration = Duration::from_secs(2);
 
+/// How often the apps that are playing are looked up, while a rule for
+/// automatic presets asks about them.
+const APPS_CHECK: Duration = Duration::from_secs(1);
+
 /// How long after a volume change is seen the sound that carries it
 /// arrives at the capture side. On Windows the measured path through a
 /// virtual cable is about 60 ms inside the cable plus 10 ms of input buffer;
@@ -498,12 +502,20 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         "Capturing {}, playing on {}",
         chosen.capture_name, chosen.output_name
     )));
+    shared.set_output_name(&chosen.output_name);
 
     let mut checked = std::time::Instant::now();
+    let mut apps_checked = checked;
     while !stop.wait(VOLUME_POLL) {
         if failure.flag.load(Relaxed) {
             let message = failure.message.lock().ok().and_then(|mut m| m.take());
             bail!(message.unwrap_or_else(|| "an audio device stopped".into()));
+        }
+        if apps_checked.elapsed() >= APPS_CHECK {
+            apps_checked = std::time::Instant::now();
+            if shared.apps_wanted.load(Relaxed) {
+                shared.set_playing_apps(super::apps::playing());
+            }
         }
         if checked.elapsed() >= UPSTREAM_CHECK {
             checked = std::time::Instant::now();

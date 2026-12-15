@@ -105,6 +105,7 @@ impl Engine {
             let _ = handle.join();
         }
         self.shared.clear_stream();
+        self.shared.set_playing_apps(None);
         self.shared.set_status(Status::Stopped);
     }
 }
@@ -140,6 +141,7 @@ fn supervise_with(mut run: impl FnMut() -> anyhow::Result<()>, shared: &Shared, 
         let result = run();
         stop.clear_wakers();
         shared.clear_stream();
+        shared.set_playing_apps(None);
         match result {
             Ok(()) => break,
             Err(e) => {

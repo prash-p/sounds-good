@@ -24,6 +24,7 @@ use crate::config::{Route, Settings};
 use crate::engine::Stop;
 use crate::shared::Shared;
 
+pub mod apps;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod buffers;
 pub mod devices;
