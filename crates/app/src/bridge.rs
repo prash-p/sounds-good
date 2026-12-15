@@ -23,7 +23,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use sounds_good_dsp::resampler::Resampler;
 use sounds_good_dsp::{db_to_lin, Processor};
 
-use crate::shared::{AudioLink, Shared, SmoothGain};
+use crate::shared::{AudioLink, Shared, SmoothGain, SourceVolume};
 
 /// Largest number of frames handled in one go; bounds the scratch buffer.
 const MAX_FRAMES: usize = 1024;
@@ -52,6 +52,10 @@ pub struct BridgeConfig {
     pub out_channels: usize,
     /// Extra audio kept buffered to ride out scheduling jitter, milliseconds.
     pub safety_ms: f32,
+    /// How long after a change of the source's volume is seen the sound
+    /// that carries it reaches the capture side, milliseconds. The time it
+    /// then spends in the bridge is added to this.
+    pub source_delay_ms: f32,
 }
 
 #[derive(Debug, Default)]
@@ -81,7 +85,10 @@ pub fn bridge(cfg: BridgeConfig, shared: Arc<Shared>) -> (CaptureSide, PlaybackS
         audio: AudioLink::new(shared),
         resampler,
         processor: Processor::new(cfg.out_rate as f32, in_ch),
+        before: SmoothGain::new(cfg.out_rate as f32),
         volume: SmoothGain::new(cfg.out_rate as f32),
+        source_volume: VolumeHistory::new(),
+        rendered: 0,
         scratch: vec![0.0; MAX_FRAMES * in_ch],
         filling: true,
         filling_frames: 0,
@@ -127,7 +134,13 @@ pub struct PlaybackSide {
     audio: AudioLink,
     resampler: Resampler,
     processor: Processor,
+    /// Gain before the processor: divides out the source's volume.
+    before: SmoothGain,
+    /// Gain after the processor: the app's volume and the source's.
     volume: SmoothGain,
+    source_volume: VolumeHistory,
+    /// Playback frames produced so far: the clock of `source_volume`.
+    rendered: u64,
     scratch: Vec<f32>,
 
     /// True while waiting for the buffer to reach its working level.
@@ -171,6 +184,48 @@ impl RecentMax {
 
     fn get(&self) -> usize {
         self.current.max(self.previous)
+    }
+}
+
+/// Most volume changes remembered at once; more than enough for someone
+/// holding down a volume key.
+const VOLUME_HISTORY: usize = 64;
+
+/// Recent values of the source's volume and when they were seen, so that a
+/// change can be applied to the sound when the sound that carries it comes
+/// through rather than as soon as it is seen. Applied early or late, the
+/// processor would for that moment see a jump in level that is not in the
+/// programme and react to it.
+struct VolumeHistory {
+    /// `(time, value)`, oldest first; times in playback frames.
+    entries: std::collections::VecDeque<(u64, SourceVolume)>,
+}
+
+impl VolumeHistory {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::VecDeque::with_capacity(VOLUME_HISTORY),
+        }
+    }
+
+    /// Notes the value seen at `now`. Never allocates.
+    fn record(&mut self, now: u64, value: SourceVolume) {
+        if self.entries.back().is_some_and(|&(_, last)| last == value) {
+            return;
+        }
+        if self.entries.len() == VOLUME_HISTORY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((now, value));
+    }
+
+    /// The value in effect at `at`. The first value seen counts as having
+    /// always been in effect. Forgets what can no longer be asked for.
+    fn at(&mut self, at: u64) -> SourceVolume {
+        while self.entries.len() > 1 && self.entries[1].0 <= at {
+            self.entries.pop_front();
+        }
+        self.entries.front().map_or(SourceVolume::UNITY, |&(_, v)| v)
     }
 }
 
@@ -253,6 +308,19 @@ impl PlaybackSide {
         }
         let play = !self.filling || self.filling_frames == 0;
 
+        // The sound about to be played was captured this long ago, and left
+        // the source's volume control `source_delay_ms` before that.
+        let out_rate = self.cfg.out_rate as f64;
+        let in_bridge = (self.fill_average + self.resampler.latency_frames() as f64) / in_rate * out_rate;
+        let delay = self.cfg.source_delay_ms as f64 / 1000.0 * out_rate + in_bridge;
+        self.source_volume
+            .record(self.rendered, self.audio.shared().source_volume());
+        let (undo, redo) = self
+            .source_volume
+            .at(self.rendered.saturating_sub(delay as u64))
+            .compensation();
+        self.rendered += frames as u64;
+
         for block in out.chunks_mut(MAX_FRAMES * out_ch) {
             let n = block.len() / out_ch;
             let scratch = &mut self.scratch[..n * in_ch];
@@ -272,8 +340,9 @@ impl PlaybackSide {
             } else {
                 scratch.fill(0.0);
             }
+            self.before.apply(scratch, in_ch, undo);
             self.processor.process(scratch);
-            let volume = db_to_lin(self.audio.shared().volume_db());
+            let volume = db_to_lin(self.audio.shared().volume_db()) * redo;
             self.volume.apply(scratch, in_ch, volume);
             map_channels(scratch, in_ch, block, out_ch);
         }
@@ -444,6 +513,7 @@ mod tests {
             out_rate,
             out_channels: 2,
             safety_ms: 4.0,
+            source_delay_ms: 0.0,
         }
     }
 
@@ -669,6 +739,114 @@ mod tests {
         let expected = db_to_lin(m.output_peak_db - 20.0);
         assert!((peak / expected - 1.0).abs() < 0.1, "{peak} vs {expected}");
         assert_eq!(shared.sample_rate.load(Relaxed), 48_000);
+    }
+
+    #[test]
+    fn volume_history_answers_for_a_time() {
+        let v = |gain| SourceVolume { gain, muted: false };
+        let mut h = VolumeHistory::new();
+        let capacity = h.entries.capacity();
+        assert_eq!(h.at(0), SourceVolume::UNITY);
+        h.record(1000, v(0.5));
+        // The first value seen counts as having always been there.
+        assert_eq!(h.at(0), v(0.5));
+        h.record(2000, v(0.5));
+        h.record(3000, v(0.25));
+        assert_eq!(h.at(2999), v(0.5));
+        assert_eq!(h.at(3000), v(0.25));
+        // Asked for later times only; earlier entries are dropped.
+        assert_eq!(h.entries.len(), 1);
+        for i in 0..VOLUME_HISTORY as u64 * 3 {
+            h.record(4000 + i, v(i as f32 / 1000.0));
+        }
+        assert_eq!(h.entries.len(), VOLUME_HISTORY);
+        // Nothing was allocated on the way.
+        assert_eq!(h.entries.capacity(), capacity);
+    }
+
+    /// Feeds a 997 Hz tone through a bridge in 10 ms steps. `level(block)`
+    /// is the tone's amplitude as it reaches the capture side and
+    /// `source(block)` the source volume the route reports at that moment.
+    /// Returns the leveler gain and the output peak of every block.
+    fn run_with_source_volume(
+        cfg: BridgeConfig,
+        blocks: usize,
+        level: impl Fn(usize) -> f32,
+        source: impl Fn(usize) -> Option<SourceVolume>,
+    ) -> Vec<(f32, f32)> {
+        let shared = Arc::new(Shared::new(&Params::default(), 0.0));
+        let (mut capture, mut playback) = bridge(cfg, shared.clone());
+        let mut out = vec![0.0f32; 2 * 480];
+        let mut phase = 0.0f32;
+        let mut result = Vec::new();
+        for k in 0..blocks {
+            shared.set_source_volume(source(k));
+            let amp = level(k);
+            let block: Vec<f32> = (0..480)
+                .flat_map(|_| {
+                    phase += 2.0 * std::f32::consts::PI * 997.0 / 48_000.0;
+                    let v = amp * phase.sin();
+                    [v, v]
+                })
+                .collect();
+            capture.push(&block, |s| s);
+            playback.render(&mut out);
+            let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            result.push((shared.meters().leveler_gain_db, peak));
+        }
+        result
+    }
+
+    #[test]
+    fn source_volume_is_divided_out_and_put_back() {
+        let cfg = stereo(48_000, 48_000);
+        let quieter = SourceVolume::from_db(-20.0, false);
+        // Full volume, and the same programme with the volume control 20 dB
+        // down (the device applies it before we capture).
+        let full = run_with_source_volume(cfg, 500, |_| 0.9, |_| None);
+        let turned_down = run_with_source_volume(cfg, 500, |_| 0.09, |_| Some(quieter));
+        let (gain_full, peak_full) = *full.last().unwrap();
+        let (gain_down, peak_down) = *turned_down.last().unwrap();
+        // The processor treats both alike…
+        assert!((gain_full - gain_down).abs() < 0.2, "{gain_full} vs {gain_down}");
+        // …and the volume control takes its 20 dB off the result.
+        assert!((peak_down / peak_full - 0.1).abs() < 0.01, "{peak_down} vs {peak_full}");
+
+        // Without knowing the volume, the leveler would take most of the
+        // turning down back.
+        let unaware = run_with_source_volume(cfg, 500, |_| 0.09, |_| None);
+        let peak_unaware = unaware.last().unwrap().1;
+        assert!(peak_unaware > 4.0 * peak_down, "{peak_unaware} vs {peak_down}");
+
+        // Muted: silence.
+        let muted = run_with_source_volume(cfg, 100, |_| 0.9, |_| Some(SourceVolume { gain: 1.0, muted: true }));
+        assert!(muted[90..].iter().all(|&(_, peak)| peak < 1e-4));
+    }
+
+    #[test]
+    fn a_volume_change_is_applied_when_the_sound_that_carries_it_arrives() {
+        // The route sees the volume go down 12 dB at block 300; the sound
+        // turned down by it reaches the capture side 100 ms (10 blocks)
+        // later.
+        let down = SourceVolume::from_db(-12.0, false);
+        let source = |k: usize| Some(if k < 300 { SourceVolume::UNITY } else { down });
+        let level = |k: usize| if k < 310 { 0.9 } else { 0.9 * down.gain };
+        let leveler_swing = |cfg: BridgeConfig| {
+            let run = run_with_source_volume(cfg, 400, level, source);
+            let before = run[299].0;
+            run[300..]
+                .iter()
+                .fold(0.0f32, |m, &(gain, _)| m.max((gain - before).abs()))
+        };
+        let aligned = leveler_swing(BridgeConfig {
+            source_delay_ms: 100.0,
+            ..stereo(48_000, 48_000)
+        });
+        assert!(aligned < 0.3, "leveler moved {aligned} dB");
+        // Applied as soon as it is seen, the processor gets a 12 dB jump for
+        // 100 ms and reacts to it.
+        let early = leveler_swing(stereo(48_000, 48_000));
+        assert!(early > 1.0, "leveler moved only {early} dB");
     }
 
     #[test]

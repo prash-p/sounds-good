@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use sounds_good_dsp::{Meters, Params, Processor};
+use sounds_good_dsp::{db_to_lin, Meters, Params, Processor};
 
 /// An `f32` that can be shared between threads.
 #[derive(Debug)]
@@ -74,6 +74,57 @@ fn params_from_array(a: &[f32; PARAM_FIELDS], enabled: bool) -> Params {
     }
 }
 
+/// The system volume of a device the sound went through before it reached
+/// us: a virtual cable or loopback device that the system plays into, on the
+/// route between two devices.
+///
+/// The volume keys act on that device. Left alone, turning them down would
+/// make the sound arrive quieter and the leveler would turn it back up, so
+/// the keys would hardly do anything. [`SourceVolume::compensation`] gives
+/// the gains that make them work as a volume control again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceVolume {
+    /// Linear gain, 0–1.
+    pub gain: f32,
+    pub muted: bool,
+}
+
+impl SourceVolume {
+    /// No volume control in the way.
+    pub const UNITY: Self = Self {
+        gain: 1.0,
+        muted: false,
+    };
+
+    /// From a level in dB, as the system reports it.
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+    pub fn from_db(db: f32, muted: bool) -> Self {
+        let gain = if db.is_finite() { db_to_lin(db) } else { 0.0 };
+        Self {
+            gain: gain.clamp(0.0, 1.0),
+            muted,
+        }
+    }
+
+    /// Gains to apply before and after processing.
+    ///
+    /// Before: divides the volume out, so the processor judges the sound by
+    /// its own level. After: puts the volume back, so the result is as much
+    /// quieter as the control says. The second gain is the one that counts,
+    /// and it is right whether or not the device really applied its volume
+    /// to the sound: if it did not, the first gain only makes the sound look
+    /// louder to the processor, whose limiter still caps it before the volume
+    /// is applied.
+    pub fn compensation(self) -> (f32, f32) {
+        if self.muted {
+            return (1.0, 0.0);
+        }
+        // Below -60 dB there is nothing worth restoring.
+        let gain = self.gain.clamp(0.0, 1.0);
+        (1.0 / gain.max(0.001), gain)
+    }
+}
+
 /// What the engine is doing, for display.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum Status {
@@ -97,6 +148,9 @@ pub struct Shared {
     generation: AtomicU32,
     /// Output volume in dB (≤ 0), applied after the processor.
     volume_db: AtomicF32,
+    /// See [`SourceVolume`]. Written by the route, read by the audio thread.
+    source_gain: AtomicF32,
+    source_muted: AtomicBool,
 
     meters: [AtomicF32; 7],
     /// Sample rate of the running stream, 0 when stopped.
@@ -125,6 +179,8 @@ impl Shared {
             enabled: AtomicBool::new(true),
             generation: AtomicU32::new(0),
             volume_db: AtomicF32::new(volume_db.min(0.0)),
+            source_gain: AtomicF32::new(1.0),
+            source_muted: AtomicBool::new(false),
             meters: std::array::from_fn(|_| AtomicF32::new(0.0)),
             sample_rate: AtomicU32::new(0),
             channels: AtomicU32::new(0),
@@ -172,6 +228,21 @@ impl Shared {
         self.volume_db.get()
     }
 
+    /// Sets the volume of the device ahead of us; `None` when there is none
+    /// to account for.
+    pub fn set_source_volume(&self, volume: Option<SourceVolume>) {
+        let v = volume.unwrap_or(SourceVolume::UNITY);
+        self.source_gain.set(v.gain);
+        self.source_muted.store(v.muted, Relaxed);
+    }
+
+    pub fn source_volume(&self) -> SourceVolume {
+        SourceVolume {
+            gain: self.source_gain.get(),
+            muted: self.source_muted.load(Relaxed),
+        }
+    }
+
     pub fn meters(&self) -> Meters {
         Meters {
             input_lufs: self.meters[0].get(),
@@ -215,6 +286,7 @@ impl Shared {
         self.sample_rate.store(0, Relaxed);
         self.channels.store(0, Relaxed);
         self.latency_us.store(0, Relaxed);
+        self.set_source_volume(None);
         self.publish_meters(&Meters::default());
     }
 }
@@ -343,6 +415,47 @@ mod tests {
         // 72 frames look-ahead + 48 extra at 48 kHz = 2.5 ms.
         assert_eq!(shared.latency_us.load(Relaxed), 2500);
         assert_eq!(shared.blocks.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn source_volume_is_divided_out_and_put_back() {
+        let half = SourceVolume::from_db(-6.0206, false);
+        let (undo, redo) = half.compensation();
+        assert!((undo - 2.0).abs() < 1e-3, "{undo}");
+        assert!((redo - 0.5).abs() < 1e-3, "{redo}");
+        // Full volume and no volume control are the same: nothing to do.
+        assert_eq!(SourceVolume::from_db(0.0, false).compensation(), (1.0, 1.0));
+        assert_eq!(SourceVolume::UNITY.compensation(), (1.0, 1.0));
+        // Muted: silence, whatever the device did to the sound.
+        assert_eq!(SourceVolume::from_db(-6.0, true).compensation(), (1.0, 0.0));
+    }
+
+    #[test]
+    fn source_volume_never_boosts_beyond_reason() {
+        // A device that reports more than 0 dB is treated as full volume, so
+        // the gain after the limiter can never exceed unity.
+        assert_eq!(SourceVolume::from_db(12.0, false).compensation(), (1.0, 1.0));
+        // Near silence and minus infinity: the undo is capped at +60 dB and
+        // the result stays (nearly) silent.
+        for db in [-90.0, f32::NEG_INFINITY, f32::NAN] {
+            let (undo, redo) = SourceVolume::from_db(db, false).compensation();
+            assert!(undo <= 1000.0 + 1e-3, "{db}: {undo}");
+            assert!(redo < 1e-4, "{db}: {redo}");
+        }
+    }
+
+    #[test]
+    fn source_volume_travels_and_clears() {
+        let shared = Shared::new(&Params::default(), 0.0);
+        assert_eq!(shared.source_volume(), SourceVolume::UNITY);
+        let v = SourceVolume {
+            gain: 0.25,
+            muted: true,
+        };
+        shared.set_source_volume(Some(v));
+        assert_eq!(shared.source_volume(), v);
+        shared.clear_stream();
+        assert_eq!(shared.source_volume(), SourceVolume::UNITY);
     }
 
     #[test]

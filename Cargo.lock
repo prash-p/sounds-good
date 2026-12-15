@@ -2702,6 +2702,7 @@ dependencies = [
  "serde",
  "sounds-good-dsp",
  "toml",
+ "windows",
 ]
 
 [[package]]

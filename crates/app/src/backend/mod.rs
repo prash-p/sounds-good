@@ -31,6 +31,7 @@ pub mod devices;
 pub mod pipewire;
 #[cfg(target_os = "macos")]
 pub mod tap;
+pub mod volume;
 
 /// A device the user can pick.
 #[derive(Clone, Debug, PartialEq, Eq)]
