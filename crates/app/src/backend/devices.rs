@@ -104,8 +104,10 @@ pub fn list_devices() -> anyhow::Result<DeviceList> {
 
 struct Chosen {
     capture: cpal::Device,
+    capture_id: String,
     capture_name: String,
     output: cpal::Device,
+    output_id: String,
     output_name: String,
 }
 
@@ -193,10 +195,54 @@ fn choose(host: &cpal::Host, settings: &Settings) -> anyhow::Result<Chosen> {
     }
     Ok(Chosen {
         capture: capture.0.clone(),
+        capture_id: capture.1.clone(),
         capture_name: capture.2.clone(),
         output: output.0.clone(),
+        output_id: output.1.clone(),
         output_name: output.2.clone(),
     })
+}
+
+/// How often the system volume is looked at.
+const VOLUME_POLL: Duration = Duration::from_millis(25);
+
+/// How often it is worked out again whether the system volume acts before
+/// the sound reaches us (the default output may change).
+const UPSTREAM_CHECK: Duration = Duration::from_secs(2);
+
+/// How long after a volume change is seen the sound that carries it
+/// arrives at the capture side. On Windows the measured path through a
+/// virtual cable is about 60 ms inside the cable plus 10 ms of input buffer;
+/// polling sees the change about half a poll late. A loopback device on
+/// macOS adds next to nothing. Off by a little, the processor briefly sees a
+/// small step in level; that is all.
+const SOURCE_DELAY_MS: f32 = if cfg!(windows) { 55.0 } else { 0.0 };
+
+/// Whether the system volume acts on the sound before we capture it: the
+/// system plays into a device that we, directly or through its other end,
+/// listen to, rather than into the device we play on.
+fn volume_is_upstream(host: &cpal::Host, chosen: &Chosen) -> bool {
+    if !super::volume::SUPPORTED {
+        return false;
+    }
+    let Some(default) = host.default_output_device() else {
+        return false;
+    };
+    let Some(id) = id_of(&default) else { return false };
+    if id == chosen.output_id {
+        // The volume keys act on what we play: nothing to account for.
+        return false;
+    }
+    id == chosen.capture_id || looks_virtual(&name_of(&default))
+}
+
+/// Tells the processing about the system volume, if it acts before us.
+fn publish_source_volume(shared: &Shared, upstream: bool) {
+    shared.set_source_volume(if upstream {
+        super::volume::default_output()
+    } else {
+        None
+    });
 }
 
 fn stream_config(supported: &SupportedStreamConfig, buffer_frames: u32) -> StreamConfig {
@@ -375,6 +421,7 @@ fn open(chosen: &Chosen, settings: &Settings, frames: Option<u32>, shared: &Arc<
             out_rate: output_config.sample_rate,
             out_channels,
             safety_ms: settings.safety_ms,
+            source_delay_ms: SOURCE_DELAY_MS,
         },
         shared.clone(),
     );
@@ -430,6 +477,12 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         failure,
     } = streams;
 
+    let mut upstream = volume_is_upstream(&host, &chosen);
+    if upstream {
+        log::info!("the system volume acts before capture; applying it after processing instead");
+    }
+    publish_source_volume(shared, upstream);
+
     playback.play().map_err(|e| anyhow!("starting playback: {e}"))?;
     capture.play().map_err(|e| anyhow!("starting capture: {e}"))?;
 
@@ -446,11 +499,24 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         chosen.capture_name, chosen.output_name
     )));
 
-    while !stop.wait(Duration::from_millis(200)) {
+    let mut checked = std::time::Instant::now();
+    while !stop.wait(VOLUME_POLL) {
         if failure.flag.load(Relaxed) {
             let message = failure.message.lock().ok().and_then(|mut m| m.take());
             bail!(message.unwrap_or_else(|| "an audio device stopped".into()));
         }
+        if checked.elapsed() >= UPSTREAM_CHECK {
+            checked = std::time::Instant::now();
+            let now = volume_is_upstream(&host, &chosen);
+            if now != upstream {
+                log::info!(
+                    "the system volume now acts {} capture",
+                    if now { "before" } else { "after" }
+                );
+                upstream = now;
+            }
+        }
+        publish_source_volume(shared, upstream);
     }
     Ok(())
 }

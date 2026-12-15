@@ -128,8 +128,11 @@ audio is being captured; nothing is recorded or leaves the program.
    captures that and plays on your first real output device; pick another under *Devices and
    routing* if that is the wrong one.
 
-The volume keys now act on BlackHole rather than on your speakers, so use the *Volume* slider in
-the window. To go back, make your speakers the output again.
+The volume keys now act on BlackHole rather than on your speakers. Sounds Good reads BlackHole's
+volume and applies it to what it plays, after the processing, so the keys keep working as a volume
+control and the leveler does not turn a change back up. (Should your loopback device have no volume
+control, the keys do nothing; use the *Volume* slider in the window.) To go back, make your
+speakers the output again.
 
 **The first start.** A downloaded copy of the app is not yet signed with an Apple developer
 certificate, so macOS refuses to open it the first time ("Apple could not verify…"). How to let
@@ -160,8 +163,10 @@ of [what that costs in delay](#delay) before you set it up.
 The program is not yet signed with a code-signing certificate, so the first time Windows may show
 "Windows protected your PC". Click *More info*, then *Run anyway*.
 
-The Windows volume keys now act on the cable rather than on your speakers, so use the *Volume*
-slider in the window or the volume control of the speakers themselves.
+The Windows volume keys now act on the cable rather than on your speakers. Sounds Good reads the
+cable's volume and applies it to what it plays, after the processing, so the keys keep working as a
+volume control. (Without that, Windows would turn the sound down before it reaches the program and
+the leveler would turn most of it back up.)
 
 Instead of a cable you can try any output device you are not listening to: make it the default
 and select it under *Devices and routing › Capture from*, where it appears with "(what it plays)".
@@ -231,8 +236,11 @@ the cable.
 cover the loudness measurement against the standard's reference values, the limiter's guarantee
 for hostile input at every look-ahead and sample rate, click-free bypass, the clock-drift
 compensation between two devices (simulated for two minutes with clocks 300 ppm apart: no
-dropouts, no discontinuities), and the handling of Core Audio buffer lists. They run in CI on
-Linux, Windows and macOS.
+dropouts, no discontinuities), the handling of Core Audio buffer lists, and how the route between
+two devices follows the system volume (a turned-down cable or loopback device is divided out
+before processing and applied afterwards, in step with the sound that carries the change). They
+run in CI on Linux, Windows and macOS. Reading that volume from Windows and macOS has been
+compiled for both but not yet tried with real volume keys.
 
 The macOS route follows the construction used by other pass-through tools
 ([FineTune](https://github.com/ronitsingh10/FineTune),

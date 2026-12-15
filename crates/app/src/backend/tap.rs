@@ -42,16 +42,16 @@ use objc2_core_audio::{
     kAudioAggregateDeviceNameKey, kAudioAggregateDeviceSubDeviceListKey, kAudioAggregateDeviceTapAutoStartKey,
     kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioDevicePropertyBufferFrameSize,
     kAudioDevicePropertyBufferFrameSizeRange, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyIOProcStreamUsage, kAudioDevicePropertyLatency, kAudioDevicePropertyNominalSampleRate,
-    kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreams, kAudioDevicePropertyTransportType,
-    kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
-    kAudioDeviceTransportTypeVirtual, kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
-    kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyTranslatePIDToProcessObject,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
-    kAudioProcessPropertyPID, kAudioStreamPropertyLatency, kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey,
-    kAudioSubTapUIDKey, kAudioTapPropertyDescription, kAudioTapPropertyFormat, AudioDeviceCreateIOProcID,
-    AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
+    kAudioDevicePropertyIOProcStreamUsage, kAudioDevicePropertyLatency, kAudioDevicePropertyMute,
+    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreams,
+    kAudioDevicePropertyTransportType, kAudioDevicePropertyVolumeDecibels, kAudioDeviceTransportTypeAggregate,
+    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeVirtual,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices, kAudioHardwarePropertyProcessObjectList,
+    kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput,
+    kAudioObjectSystemObject, kAudioProcessPropertyPID, kAudioStreamPropertyLatency, kAudioSubDeviceUIDKey,
+    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyDescription, kAudioTapPropertyFormat,
+    AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
     AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice,
     AudioHardwareDestroyProcessTap, AudioHardwareIOProcStreamUsage, AudioObjectGetPropertyData,
     AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
@@ -317,6 +317,46 @@ fn transport(device: AudioObjectID) -> u32 {
         )
     }
     .unwrap_or(0)
+}
+
+/// Output volume of one channel ("element") of a device in dB, if it has a
+/// volume control there.
+fn volume_db(device: AudioObjectID, element: u32) -> Option<f32> {
+    let address = AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyVolumeDecibels,
+        mScope: kAudioObjectPropertyScopeOutput,
+        mElement: element,
+    };
+    let mut value = 0.0f32;
+    let mut size = std::mem::size_of::<f32>() as u32;
+    // SAFETY: the property is one `f32`; the pointers are valid for it.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            NonNull::from(&address),
+            0,
+            ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut value).cast(),
+        )
+    };
+    (status == 0 && size as usize == std::mem::size_of::<f32>()).then_some(value)
+}
+
+/// Volume and mute of the default output device. Devices have a volume
+/// control either for all channels together (element 0) or one per channel;
+/// for the latter the loudest channel counts.
+pub fn default_output_volume() -> Option<crate::shared::SourceVolume> {
+    let device = default_output()?;
+    let db = volume_db(device, kAudioObjectPropertyElementMain).or_else(|| {
+        (1..=2)
+            .filter_map(|channel| volume_db(device, channel))
+            .reduce(f32::max)
+    })?;
+    // SAFETY: the property is a `u32`.
+    let muted =
+        unsafe { get::<u32>(device, kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput) }.is_ok_and(|m| m != 0);
+    Some(crate::shared::SourceVolume::from_db(db, muted))
 }
 
 /// Name of the device the system plays on by default.
