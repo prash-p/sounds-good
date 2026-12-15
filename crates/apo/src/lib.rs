@@ -120,22 +120,37 @@ mod exports {
         }
         // SAFETY: checked for null.
         unsafe { *out = std::ptr::null_mut() };
-        if !outer.is_null() {
+        // SAFETY: checked for null.
+        let iid = unsafe { &*iid };
+        // As part of another object (the audio engine makes it so), only
+        // its own IUnknown may be asked for, as COM's rules say.
+        if !outer.is_null() && *iid != IUnknown::IID {
             return CLASS_E_NOAGGREGATION;
         }
         let hr = catch_unwind(AssertUnwindSafe(|| {
             static SYSTEM: System = System;
-            let object = Apo::create(&SYSTEM);
+            let object = Apo::create(&SYSTEM, outer);
+            if !outer.is_null() {
+                // SAFETY: checked for null.
+                unsafe { *out = object };
+                return S_OK;
+            }
             // SAFETY: a fresh object with one reference, which is given up
             // after asking it for the interface (freeing it if that failed).
             unsafe {
                 let unknown = IUnknown::from_raw(object);
-                unknown.query(&*iid, out)
+                unknown.query(iid, out)
             }
         }))
         .unwrap_or(E_UNEXPECTED);
-        // SAFETY: checked for null.
-        debug_log(&format!("created, as {:?}: {hr:?}", unsafe { *iid }));
+        debug_log(&format!(
+            "created{}, as {iid:?}: {hr:?}",
+            if outer.is_null() {
+                ""
+            } else {
+                " as part of another object"
+            }
+        ));
         hr
     }
 

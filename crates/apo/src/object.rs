@@ -52,18 +52,32 @@ const RT: usize = 1;
 const CONFIG: usize = 2;
 const EFFECTS: usize = 3;
 const NOTIFICATIONS: usize = 4;
+const OWN: usize = 5;
 
 /// The APO.
+///
+/// The audio engine makes it part of an object of its own (COM
+/// aggregation): then that "outer" object is its identity, every interface
+/// but the APO's own `IUnknown` passes `QueryInterface`, `AddRef` and
+/// `Release` on to it, and the outer object holds the APO through that own
+/// `IUnknown`, whose count of references decides when the APO goes. Made on
+/// its own, the APO is its own identity, through `IAudioProcessingObject`.
 #[repr(C)]
 pub(crate) struct Apo {
     // One vtable pointer per interface, in the order of the constants
-    // above. `IAudioProcessingObject`'s is also the object's `IUnknown`.
+    // above.
     apo: &'static IAudioProcessingObject_Vtbl,
     rt: &'static IAudioProcessingObjectRT_Vtbl,
     config: &'static IAudioProcessingObjectConfiguration_Vtbl,
     effects: &'static IAudioSystemEffects2_Vtbl,
     notifications: &'static IAudioProcessingObjectNotifications_Vtbl,
+    own: &'static IUnknown_Vtbl,
 
+    /// The object this one is part of (not counted, as COM's rules have
+    /// it: it holds this one), or null.
+    outer: *mut c_void,
+    /// References through the APO's own `IUnknown`, or, made on its own,
+    /// through any of its interfaces.
     refs: AtomicU32,
     env: &'static dyn Environment,
     /// Everything but the real-time state; only for the setup calls.
@@ -132,15 +146,26 @@ struct Stream {
     blocks: u64,
 }
 
+// SAFETY: `outer` is only used to call the outer object's `IUnknown`, which
+// COM objects that aggregate others allow from any thread (the audio
+// engine's do: the APO is "Both" threaded); everything else is
+// synchronized.
+unsafe impl Send for Apo {}
+// SAFETY: as above.
+unsafe impl Sync for Apo {}
+
 impl Apo {
-    /// A new object with one reference, as its `IUnknown`.
-    pub fn create(env: &'static dyn Environment) -> *mut c_void {
+    /// A new object with one reference, as its own `IUnknown`: as part of
+    /// `outer` if it is not null.
+    pub fn create(env: &'static dyn Environment, outer: *mut c_void) -> *mut c_void {
         let object = Box::new(Apo {
             apo: &APO_VTBL,
             rt: &RT_VTBL,
             config: &CONFIG_VTBL,
             effects: &EFFECTS_VTBL,
             notifications: &NOTIFICATIONS_VTBL,
+            own: &OWN_VTBL,
+            outer,
             refs: AtomicU32::new(1),
             env,
             setup: Mutex::default(),
@@ -151,7 +176,8 @@ impl Apo {
             #[cfg(test)]
             explode: AtomicBool::new(false),
         });
-        Box::into_raw(object).cast()
+        let own = if outer.is_null() { APO } else { OWN };
+        (Box::into_raw(object) as *mut *const c_void).wrapping_add(own).cast()
     }
 
     /// The pointer that is this object's interface number `index`.
@@ -172,8 +198,37 @@ impl Apo {
 
     // IUnknown
 
+    /// The outer object's `IUnknown` functions, when there is one.
+    fn outer(&self) -> Option<&IUnknown_Vtbl> {
+        // SAFETY: the outer object is a live COM object (it holds this
+        // one), whose first field is its vtable.
+        (!self.outer.is_null()).then(|| unsafe { &**(self.outer as *const *const IUnknown_Vtbl) })
+    }
+
+    /// `QueryInterface` through any interface but the own `IUnknown`.
     fn query_interface(&self, iid: &GUID, out: *mut *mut c_void) -> HRESULT {
+        match self.outer() {
+            // SAFETY: passed on as received.
+            Some(outer) => unsafe { (outer.QueryInterface)(self.outer, iid, out) },
+            None => self.own_query_interface(iid, out),
+        }
+    }
+
+    /// `AddRef` through any interface but the own `IUnknown`.
+    fn add_ref(&self) -> u32 {
+        match self.outer() {
+            // SAFETY: a plain call on the outer object.
+            Some(outer) => unsafe { (outer.AddRef)(self.outer) },
+            None => self.refs.fetch_add(1, Relaxed) + 1,
+        }
+    }
+
+    /// `QueryInterface` through the own `IUnknown`. A reference for an
+    /// interface other than that is the outer object's, as COM's rules
+    /// say: whoever asked holds the outer object through it.
+    fn own_query_interface(&self, iid: &GUID, out: *mut *mut c_void) -> HRESULT {
         let index = match *iid {
+            IUnknown::IID if !self.outer.is_null() => OWN,
             IUnknown::IID | IAudioProcessingObject::IID => APO,
             IAudioProcessingObjectRT::IID => RT,
             IAudioProcessingObjectConfiguration::IID => CONFIG,
@@ -186,7 +241,11 @@ impl Apo {
                 return E_NOINTERFACE;
             }
         };
-        self.refs.fetch_add(1, Relaxed);
+        if index == OWN {
+            self.refs.fetch_add(1, Relaxed);
+        } else {
+            self.add_ref();
+        }
         // SAFETY: as above.
         unsafe { *out = self.interface(index) };
         S_OK
@@ -855,12 +914,50 @@ unsafe extern "system" fn query_interface<const I: usize>(
 
 unsafe extern "system" fn add_ref<const I: usize>(this: *mut c_void) -> u32 {
     // SAFETY: called through one of the object's interfaces.
-    unsafe { object::<I>(this) }.refs.fetch_add(1, Relaxed) + 1
+    unsafe { object::<I>(this) }.add_ref()
 }
 
 unsafe extern "system" fn release<const I: usize>(this: *mut c_void) -> u32 {
     // SAFETY: called through one of the object's interfaces.
     let apo = unsafe { object::<I>(this) };
+    match apo.outer() {
+        // SAFETY: a plain call on the outer object.
+        Some(outer) => unsafe { (outer.Release)(apo.outer) },
+        // SAFETY: the object's own reference.
+        None => unsafe { release_own(apo) },
+    }
+}
+
+unsafe extern "system" fn own_query_interface(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    if iid.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: called through the object's own IUnknown.
+    guarded(|| unsafe { object::<OWN>(this).own_query_interface(&*iid, out) })
+}
+
+unsafe extern "system" fn own_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: called through the object's own IUnknown.
+    unsafe { object::<OWN>(this) }.refs.fetch_add(1, Relaxed) + 1
+}
+
+unsafe extern "system" fn own_release(this: *mut c_void) -> u32 {
+    // SAFETY: called through the object's own IUnknown, for one of its
+    // references.
+    unsafe { release_own(object::<OWN>(this)) }
+}
+
+static OWN_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
+    QueryInterface: own_query_interface,
+    AddRef: own_add_ref,
+    Release: own_release,
+};
+
+/// Gives up one of the object's own references, freeing it with the last.
+///
+/// # Safety
+/// The caller holds that reference, and does not use `apo` afterwards.
+unsafe fn release_own(apo: &Apo) -> u32 {
     let left = apo.refs.fetch_sub(1, Release) - 1;
     if left == 0 {
         fence(Acquire);
