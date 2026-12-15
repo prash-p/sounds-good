@@ -10,6 +10,7 @@ mod config;
 mod diagnostics;
 mod engine;
 mod gui;
+mod icon;
 mod login;
 mod offline;
 mod shared;
