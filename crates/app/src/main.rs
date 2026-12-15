@@ -26,7 +26,7 @@ use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use sounds_good_dsp::Preset;
 
-use config::{Route, Settings};
+use config::{Route, Settings, Surround};
 use engine::Engine;
 use shared::{Shared, Status};
 
@@ -93,6 +93,9 @@ struct RunArgs {
     /// Frames per audio cycle to ask the devices for [default: saved settings, normally automatic]
     #[arg(long)]
     buffer_frames: Option<u32>,
+    /// PipeWire route: surround sound off, mix-down (to stereo, dialogue first) or keep [default: saved settings]
+    #[arg(long, value_name = "MODE")]
+    surround: Option<String>,
     /// Route the sound without processing it (for measuring the delay of a route)
     #[arg(long)]
     bypass: bool,
@@ -108,6 +111,15 @@ fn parse_preset(name: &str) -> anyhow::Result<Preset> {
     Preset::from_name(name).with_context(|| {
         let names: Vec<String> = Preset::ALL.iter().map(|p| p.name().to_lowercase()).collect();
         format!("unknown preset \"{name}\" ({})", names.join(", "))
+    })
+}
+
+fn parse_surround(name: &str) -> anyhow::Result<Surround> {
+    Ok(match name.to_lowercase().as_str() {
+        "off" => Surround::Off,
+        "mix-down" | "mixdown" => Surround::MixDown,
+        "keep" => Surround::Keep,
+        other => bail!("unknown surround mode \"{other}\" (off, mix-down, keep)"),
     })
 }
 
@@ -247,6 +259,9 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
     }
     if let Some(frames) = args.buffer_frames {
         settings.buffer_frames = frames;
+    }
+    if let Some(mode) = &args.surround {
+        settings.surround = parse_surround(mode)?;
     }
     settings.params.enabled = !args.bypass;
     let settings = settings.sanitized();
