@@ -9,7 +9,9 @@
 #   * quiet material is raised and loud material never exceeds the ceiling,
 #   * the app knows which device it plays on and which apps play into it
 #     (for automatic presets),
-#   * the previous default device is restored on exit.
+#   * the previous default device is restored on exit,
+#   * with surround sound mixed down, the device takes 7.1 and mixes it to
+#     stereo with the centre (dialogue) at full level.
 #
 # Needs: pipewire, pipewire-pulse, wireplumber, pulseaudio-utils, dbus, python3.
 # Usage: tests/e2e/linux-pipewire.sh [path/to/sounds-good]
@@ -165,4 +167,53 @@ for _ in $(seq 50); do kill -0 "$APP" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$APP" 2>/dev/null && fail "the app did not exit on Ctrl-C"
 wait_for "the default device to be restored" sh -c 'pactl get-default-sink | grep -qx fake_speakers'
 echo "ok: previous default device restored on exit"
+
+# Surround, mixed down. Bypassed, so that what arrives is the mix-down alone.
+start app-surround env RUST_LOG=info "$BIN" run --quiet --bypass --surround mix-down
+APP=${PIDS[-1]}
+wait_for "the 7.1 device" sh -c 'pactl list sinks | grep -A3 "Name: sounds-good" | grep -q "8ch"'
+wait_for "Sounds Good to become the default" sh -c 'pactl get-default-sink | grep -qx sounds-good'
+echo "ok: 7.1 device present"
+python3 - <<'PY'
+import math, struct, wave
+# One channel after another, half a second each: FL FR FC LFE SL SR.
+with wave.open("six.wav", "wb") as w:
+    w.setnchannels(6); w.setsampwidth(2); w.setframerate(48000)
+    frames = []
+    for ch in range(6):
+        for i in range(24000):
+            v = [0] * 6
+            if 4000 < i < 20000:
+                v[ch] = int(32767 * 0.25 * math.sin(2 * math.pi * 200 * i / 48000))
+            frames.append(struct.pack("<6h", *v))
+    w.writeframes(b"".join(frames))
+PY
+pw-record --target fake_speakers --rate 48000 --channels 2 --format s16 \
+    -P '{ stream.capture.sink=true node.name=e2e-rec }' surround-rec.wav &
+REC=$!
+wait_for "the recorder" sh -c 'pw-link -i | grep -q e2e-rec:input_FL'
+pw-play --channel-map FL,FR,FC,LFE,SL,SR six.wav
+sleep 0.3
+kill -INT $REC; wait $REC 2>/dev/null || true
+python3 - <<'PY' || fail "surround checks"
+import array, math, sys, wave
+w = wave.open("surround-rec.wav"); a = array.array("h", w.readframes(w.getnframes()))
+left, right = a[0::2], a[1::2]
+start = next(i for i in range(len(left)) if abs(left[i]) + abs(right[i]) > 300) - 4000
+ref = 0.25 / math.sqrt(2) * 32768
+def level(x, segment):
+    b = start + segment * 24000 + 6000
+    part = x[b:b + 12000]
+    return math.sqrt(sum(v * v for v in part) / len(part)) / ref
+expected = {"FL": (1, 0), "FR": (0, 1), "FC": (1, 1), "LFE": (0.5, 0.5), "SL": (0.707, 0), "SR": (0, 0.707)}
+ok = True
+for segment, (name, (l, r)) in enumerate(expected.items()):
+    got = (level(left, segment), level(right, segment))
+    good = abs(got[0] - l) < 0.03 and abs(got[1] - r) < 0.03
+    print(("ok: " if good else "FAIL: ") + f"{name} arrives at {got[0]:.3f} left, {got[1]:.3f} right (expected {l}, {r})")
+    ok &= good
+sys.exit(0 if ok else 1)
+PY
+kill -INT "$APP"
+for _ in $(seq 50); do kill -0 "$APP" 2>/dev/null || break; sleep 0.1; done
 echo "PASS"

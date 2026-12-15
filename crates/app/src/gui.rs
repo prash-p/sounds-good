@@ -12,7 +12,7 @@ use sounds_good_dsp::{Meters, Preset};
 
 use crate::backend::{self, DeviceInfo, DeviceList};
 use crate::background::{self, Claim, Command, Remote};
-use crate::config::{Route, Settings};
+use crate::config::{Route, Settings, Surround};
 use crate::diagnostics;
 use crate::engine::Engine;
 use crate::login;
@@ -961,6 +961,20 @@ impl<'a> App<'a> {
                         "Make it the default output while running",
                     );
                     ui.end_row();
+                    ui.label("Surround sound").on_hover_text(
+                        "With surround, the device takes 5.1 and 7.1 from players, so the dialogue \
+                         arrives on its own centre channel instead of already mixed into the sides. \
+                         Stereo passes through unchanged.",
+                    );
+                    egui::ComboBox::from_id_salt("surround")
+                        .selected_text(self.core.settings.surround.label())
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for mode in Surround::ALL {
+                                ui.selectable_value(&mut self.core.settings.surround, mode, mode.label());
+                            }
+                        });
+                    ui.end_row();
                 }
                 if concrete == Route::Devices {
                     ui.label("Safety buffer").on_hover_text(
@@ -1009,6 +1023,7 @@ impl<'a> App<'a> {
             || self.core.settings.capture_device != before.capture_device
             || self.core.settings.output_device != before.output_device
             || self.core.settings.make_default != before.make_default
+            || self.core.settings.surround != before.surround
             || self.core.settings.safety_ms != before.safety_ms;
         if routing_changed {
             self.route_changed();

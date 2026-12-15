@@ -34,6 +34,35 @@ impl Route {
     }
 }
 
+/// What the PipeWire route's device offers players, and what becomes of
+/// surround sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Surround {
+    /// A stereo device: players mix surround sound down themselves, with
+    /// the centre (dialogue) 3 dB down like everything else.
+    #[default]
+    Off,
+    /// A 7.1 device. Surround sound is mixed down to stereo here, with the
+    /// centre at full level, and then processed.
+    MixDown,
+    /// A 7.1 device whose channels are processed and kept, for a surround
+    /// system.
+    Keep,
+}
+
+impl Surround {
+    pub const ALL: [Surround; 3] = [Surround::Off, Surround::MixDown, Surround::Keep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Surround::Off => "Stereo only",
+            Surround::MixDown => "Mix it down to stereo, dialogue first",
+            Surround::Keep => "Keep it, for a surround system",
+        }
+    }
+}
+
 /// Everything that is remembered between runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -55,6 +84,8 @@ pub struct Settings {
     /// PipeWire route: make the virtual device the default output while the
     /// app runs, and restore the previous default afterwards.
     pub make_default: bool,
+    /// PipeWire route: whether the virtual device takes surround sound.
+    pub surround: Surround,
     /// Whether routing starts as soon as the app does.
     pub autostart: bool,
     /// Whether closing the window leaves the processing running, with the
@@ -75,6 +106,7 @@ impl Default for Settings {
             safety_ms: 5.0,
             buffer_frames: 0,
             make_default: true,
+            surround: Surround::Off,
             autostart: true,
             keep_running: true,
             profiles: Profiles::default(),
@@ -203,6 +235,7 @@ mod tests {
             volume_db: -6.0,
             route: Route::Devices,
             capture_device: Some("WASAPI:{abc}".into()),
+            surround: Surround::MixDown,
             profiles: Profiles {
                 enabled: true,
                 rules: vec![crate::profiles::Rule {

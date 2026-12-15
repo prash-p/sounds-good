@@ -43,6 +43,7 @@ mod params;
 mod processor;
 pub mod resampler;
 mod speech;
+pub mod surround;
 
 pub use compressor::Compressor;
 pub use dialogue::DialogueEnhancer;

@@ -13,6 +13,13 @@
 //!
 //! While running, the sink is made the default output so everything plays
 //! through it; the previous default is restored on exit.
+//!
+//! The sink is stereo, or 7.1 when surround sound is wanted (see
+//! [`Surround`]). Stereo played into the 7.1 sink arrives on its front left
+//! and right channels only (PipeWire does not spread stereo over the other
+//! channels unless upmixing was switched on), and comes out of the mix-down
+//! unchanged. With surround kept, the output stream is 7.1 too and PipeWire
+//! fits it to the device it plays on.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,17 +32,28 @@ use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
 use pw::stream::{StreamFlags, StreamRc, StreamState};
-use sounds_good_dsp::{db_to_lin, Processor};
+use sounds_good_dsp::{db_to_lin, surround, Processor};
 
 use super::{DeviceInfo, DeviceList};
-use crate::config::Settings;
+use crate::config::{Settings, Surround};
 use crate::engine::Stop;
 use crate::shared::{AtomicF32, AudioLink, Shared, SmoothGain, Status};
 
 const SINK_NAME: &str = "sounds-good";
 const SINK_DESCRIPTION: &str = "Sounds Good";
 const OUTPUT_NAME: &str = "sounds-good-output";
-const CHANNELS: usize = 2;
+const STEREO: [u32; 2] = [spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR];
+/// The order `sounds_good_dsp` expects for eight channels.
+const SURROUND_7_1: [u32; 8] = [
+    spa::sys::SPA_AUDIO_CHANNEL_FL,
+    spa::sys::SPA_AUDIO_CHANNEL_FR,
+    spa::sys::SPA_AUDIO_CHANNEL_FC,
+    spa::sys::SPA_AUDIO_CHANNEL_LFE,
+    spa::sys::SPA_AUDIO_CHANNEL_RL,
+    spa::sys::SPA_AUDIO_CHANNEL_RR,
+    spa::sys::SPA_AUDIO_CHANNEL_SL,
+    spa::sys::SPA_AUDIO_CHANNEL_SR,
+];
 /// Largest block handled per cycle; PipeWire's default maximum is 8192.
 const MAX_QUANTUM: usize = 8192;
 const SAMPLE_BYTES: usize = std::mem::size_of::<f32>();
@@ -403,6 +421,8 @@ pub fn list_devices() -> anyhow::Result<DeviceList> {
 struct Rt {
     processor: Option<Processor>,
     link: AudioLink,
+    /// What came into a 7.1 sink, to be mixed down before processing.
+    input: Vec<f32>,
     /// The block handed from the sink callback to the output callback.
     block: Vec<f32>,
     frames: usize,
@@ -423,13 +443,38 @@ struct SinkVolume {
     muted: AtomicBool,
 }
 
-fn format_param(buffer: &mut Vec<u8>) -> anyhow::Result<&spa::pod::Pod> {
+/// Channels of the sink and of the output stream.
+fn channel_counts(surround: Surround) -> (usize, usize) {
+    match surround {
+        Surround::Off => (2, 2),
+        Surround::MixDown => (8, 2),
+        Surround::Keep => (8, 8),
+    }
+}
+
+fn positions(channels: usize) -> &'static [u32] {
+    if channels == SURROUND_7_1.len() {
+        &SURROUND_7_1
+    } else {
+        &STEREO
+    }
+}
+
+/// The `audio.position` property for a channel count.
+fn position_names(channels: usize) -> &'static str {
+    if channels == SURROUND_7_1.len() {
+        "FL,FR,FC,LFE,RL,RR,SL,SR"
+    } else {
+        "FL,FR"
+    }
+}
+
+fn format_param(buffer: &mut Vec<u8>, channels: usize) -> anyhow::Result<&spa::pod::Pod> {
     let mut info = spa::param::audio::AudioInfoRaw::new();
     info.set_format(spa::param::audio::AudioFormat::F32LE);
-    info.set_channels(CHANNELS as u32);
+    info.set_channels(channels as u32);
     let mut position = [0u32; spa::sys::SPA_AUDIO_MAX_CHANNELS as usize];
-    position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
-    position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+    position[..channels].copy_from_slice(positions(channels));
     info.set_position(position);
     // The rate is left open: the stream then runs at whatever rate the graph
     // uses and no resampler is inserted.
@@ -448,7 +493,7 @@ fn format_param(buffer: &mut Vec<u8>) -> anyhow::Result<&spa::pod::Pod> {
     spa::pod::Pod::from_bytes(buffer).ok_or_else(|| anyhow!("building audio format"))
 }
 
-fn parse_rate(param: &spa::pod::Pod) -> Option<u32> {
+fn parse_rate(param: &spa::pod::Pod, channels: usize) -> Option<u32> {
     use spa::param::format::{MediaSubtype, MediaType};
     let (media_type, media_subtype) = spa::param::format_utils::parse_format(param).ok()?;
     if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
@@ -456,10 +501,12 @@ fn parse_rate(param: &spa::pod::Pod) -> Option<u32> {
     }
     let mut info = spa::param::audio::AudioInfoRaw::new();
     info.parse(param).ok()?;
-    (info.channels() as usize == CHANNELS && info.rate() > 0).then_some(info.rate())
+    (info.channels() as usize == channels && info.rate() > 0).then_some(info.rate())
 }
 
 pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyhow::Result<()> {
+    let (sink_channels, out_channels) = channel_counts(settings.surround);
+    let mixing = sink_channels != out_channels;
     let conn = Connection::open(settings.make_default)?;
     conn.graph.borrow_mut().shared = Some(shared.clone());
     conn.roundtrip()?;
@@ -492,7 +539,8 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
     let rt = Arc::new(Mutex::new(Rt {
         processor: None,
         link: AudioLink::new(shared.clone()),
-        block: vec![0.0; MAX_QUANTUM * CHANNELS],
+        input: vec![0.0; if mixing { MAX_QUANTUM * sink_channels } else { 0 }],
+        block: vec![0.0; MAX_QUANTUM * out_channels],
         frames: 0,
         pre: SmoothGain::new(48_000.0),
         post: SmoothGain::new(48_000.0),
@@ -516,6 +564,8 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         *pw::keys::NODE_GROUP => group.as_str(),
         *pw::keys::NODE_LINK_GROUP => group.as_str(),
         *pw::keys::NODE_PASSIVE => "true",
+        *pw::keys::AUDIO_CHANNELS => out_channels.to_string(),
+        "audio.position" => position_names(out_channels),
     };
     if let Some((name, _)) = &output_target {
         output_props.insert(*pw::keys::TARGET_OBJECT, name.as_str());
@@ -542,11 +592,14 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
             };
             let datas = buffer.datas_mut();
             let Some(data) = datas.first_mut() else { return };
-            let stride = SAMPLE_BYTES * CHANNELS;
+            let stride = SAMPLE_BYTES * out_channels;
             let mut written = 0;
             if let (Some(bytes), Ok(mut rt)) = (data.data(), out_rt.try_lock()) {
                 let frames = rt.frames.min(bytes.len() / stride);
-                for (dst, src) in bytes.chunks_exact_mut(SAMPLE_BYTES).zip(&rt.block[..frames * CHANNELS]) {
+                for (dst, src) in bytes
+                    .chunks_exact_mut(SAMPLE_BYTES)
+                    .zip(&rt.block[..frames * out_channels])
+                {
                     dst.copy_from_slice(&src.to_le_bytes());
                 }
                 rt.frames = 0;
@@ -568,6 +621,8 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         *pw::keys::NODE_GROUP => group.as_str(),
         *pw::keys::NODE_LINK_GROUP => group.as_str(),
         *pw::keys::NODE_VIRTUAL => "true",
+        *pw::keys::AUDIO_CHANNELS => sink_channels.to_string(),
+        "audio.position" => position_names(sink_channels),
     };
     let sink = StreamRc::new(conn.core.clone(), SINK_NAME, sink_props).context("creating sink stream")?;
 
@@ -597,7 +652,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
                     let rate = state_shared.sample_rate.load(Relaxed);
                     state_shared.clear_stream();
                     state_shared.sample_rate.store(rate, Relaxed);
-                    state_shared.channels.store(CHANNELS as u32, Relaxed);
+                    state_shared.channels.store(sink_channels as u32, Relaxed);
                 }
                 _ => {}
             }
@@ -606,19 +661,21 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
             if id != spa::param::ParamType::Format.as_raw() {
                 return;
             }
-            let Some(rate) = param.and_then(parse_rate) else { return };
+            let Some(rate) = param.and_then(|p| parse_rate(p, sink_channels)) else {
+                return;
+            };
             // The stream is not processing while its format is negotiated,
             // so this lock is never contended with the audio thread.
             let mut rt = format_rt.lock().unwrap_or_else(|e| e.into_inner());
             let rebuild = rt.processor.as_ref().is_none_or(|p| p.sample_rate() != rate as f32);
             if rebuild {
                 log::info!("virtual device running at {rate} Hz");
-                rt.processor = Some(Processor::new(rate as f32, CHANNELS));
+                rt.processor = Some(Processor::new(rate as f32, out_channels));
                 rt.pre = SmoothGain::new(rate as f32);
                 rt.post = SmoothGain::new(rate as f32);
             }
             format_shared.sample_rate.store(rate, Relaxed);
-            format_shared.channels.store(CHANNELS as u32, Relaxed);
+            format_shared.channels.store(sink_channels as u32, Relaxed);
         })
         .control_info(move |_, _, id, control| {
             if control.is_null() {
@@ -655,8 +712,9 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
                         if let Some(bytes) = data.data() {
                             let end = (offset + size).min(bytes.len());
                             let bytes = &bytes[offset.min(end)..end];
-                            frames = (bytes.len() / (SAMPLE_BYTES * CHANNELS)).min(MAX_QUANTUM);
-                            for (dst, src) in rt.block[..frames * CHANNELS]
+                            frames = (bytes.len() / (SAMPLE_BYTES * sink_channels)).min(MAX_QUANTUM);
+                            let into = if mixing { &mut rt.input } else { &mut rt.block };
+                            for (dst, src) in into[..frames * sink_channels]
                                 .iter_mut()
                                 .zip(bytes.chunks_exact(SAMPLE_BYTES))
                             {
@@ -668,7 +726,14 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
                 if frames == 0 {
                     return;
                 }
-                let block = &mut rt.block[..frames * CHANNELS];
+                if mixing {
+                    surround::mix_down(
+                        &rt.input[..frames * sink_channels],
+                        sink_channels,
+                        &mut rt.block[..frames * out_channels],
+                    );
+                }
+                let block = &mut rt.block[..frames * out_channels];
 
                 // See `SinkVolume`. Below -60 dB there is nothing worth
                 // restoring.
@@ -679,7 +744,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
                     system
                 };
                 let undo = if system > 0.001 { 1.0 / system } else { 1.0 };
-                rt.pre.apply(block, CHANNELS, undo);
+                rt.pre.apply(block, out_channels, undo);
 
                 rt.link.sync(processor);
                 processor.process(block);
@@ -687,7 +752,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
 
                 let app = db_to_lin(process_shared.volume_db());
                 let redo = if system > 0.001 { system } else { 1.0 };
-                rt.post.apply(block, CHANNELS, redo * app);
+                rt.post.apply(block, out_channels, redo * app);
 
                 rt.frames = frames;
             }
@@ -700,7 +765,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         .context("registering sink stream")?;
 
     let mut format_bytes = Vec::new();
-    let mut params = [format_param(&mut format_bytes)?];
+    let mut params = [format_param(&mut format_bytes, out_channels)?];
     output
         .connect(
             spa::utils::Direction::Output,
@@ -710,7 +775,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         )
         .context("connecting output stream")?;
     let mut format_bytes = Vec::new();
-    let mut params = [format_param(&mut format_bytes)?];
+    let mut params = [format_param(&mut format_bytes, sink_channels)?];
     sink.connect(
         spa::utils::Direction::Input,
         None,
@@ -748,9 +813,14 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
         }
     });
 
+    let layout = match settings.surround {
+        Surround::Off => "",
+        Surround::MixDown => " (7.1, mixed down)",
+        Surround::Keep => " (7.1)",
+    };
     let route = match &output_target {
-        Some((_, description)) => format!("Virtual device \"{SINK_DESCRIPTION}\", playing on {description}"),
-        None => format!("Virtual device \"{SINK_DESCRIPTION}\", playing on the default output"),
+        Some((_, description)) => format!("Virtual device \"{SINK_DESCRIPTION}\"{layout}, playing on {description}"),
+        None => format!("Virtual device \"{SINK_DESCRIPTION}\"{layout}, playing on the default output"),
     };
     // Verified by measurement: nothing but the look-ahead is added.
     shared.latency_exact.store(true, Relaxed);
