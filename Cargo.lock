@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "sounds-good"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3300,7 +3300,7 @@ dependencies = [
 
 [[package]]
 name = "sounds-good-dsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
