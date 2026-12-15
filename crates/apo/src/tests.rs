@@ -5,12 +5,13 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL, GUID, HRESULT, PWSTR};
+use windows::core::{implement, IUnknown, IUnknown_Vtbl, Interface, Ref, Result, BOOL, GUID, HRESULT, PWSTR};
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, E_ABORT, E_INVALIDARG, E_NOTIMPL, E_POINTER, HANDLE, S_FALSE, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_ABORT, E_INVALIDARG, E_NOTIMPL, E_POINTER, HANDLE, S_FALSE,
+    S_OK,
 };
 use windows::Win32::Media::Audio::Apo::*;
 use windows::Win32::Media::Audio::{
@@ -400,7 +401,7 @@ struct Under {
 fn create(env: Env) -> Under {
     let env: &'static Env = Box::leak(Box::new(env));
     // SAFETY: a fresh object, whose one reference this takes.
-    let unknown = unsafe { IUnknown::from_raw(Apo::create(env)) };
+    let unknown = unsafe { IUnknown::from_raw(Apo::create(env, std::ptr::null_mut())) };
     Under {
         apo: unknown.cast().unwrap(),
         rt: unknown.cast().unwrap(),
@@ -571,6 +572,107 @@ fn the_factory_makes_it_and_only_it() {
         assert!(apo.cast::<IClassFactory>().is_err());
     }
     assert_eq!(crate::DllCanUnloadNow(), S_FALSE);
+}
+
+/// An object the APO is made part of, as the audio engine does: it is the
+/// identity, holds the APO through the APO's own `IUnknown`, and asks that
+/// for the interfaces it does not have itself.
+#[repr(C)]
+struct Outer {
+    vtbl: &'static IUnknown_Vtbl,
+    refs: AtomicU32,
+    inner: AtomicPtr<c_void>,
+}
+
+unsafe extern "system" fn outer_query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    // SAFETY: as COM calls it, on a live `Outer`.
+    unsafe {
+        let outer = &*(this as *const Outer);
+        if *iid == IUnknown::IID {
+            outer.refs.fetch_add(1, Relaxed);
+            *out = this;
+            return S_OK;
+        }
+        let inner = outer.inner.load(Relaxed);
+        ((**(inner as *const *const IUnknown_Vtbl)).QueryInterface)(inner, iid, out)
+    }
+}
+
+unsafe extern "system" fn outer_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: as COM calls it, on a live `Outer`.
+    unsafe { &*(this as *const Outer) }.refs.fetch_add(1, Relaxed) + 1
+}
+
+unsafe extern "system" fn outer_release(this: *mut c_void) -> u32 {
+    // SAFETY: as COM calls it, on a live `Outer` (which the test frees).
+    unsafe { &*(this as *const Outer) }.refs.fetch_sub(1, Relaxed) - 1
+}
+
+static OUTER_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
+    QueryInterface: outer_query,
+    AddRef: outer_add_ref,
+    Release: outer_release,
+};
+
+#[test]
+fn the_audio_engine_can_make_it_part_of_an_object_of_its_own() {
+    let outer = Outer {
+        vtbl: &OUTER_VTBL,
+        refs: AtomicU32::new(1),
+        inner: AtomicPtr::new(std::ptr::null_mut()),
+    };
+    let outer_ptr = &outer as *const Outer as *mut c_void;
+    let refs = || outer.refs.load(Relaxed);
+    // SAFETY: COM calls as the audio engine makes them, on live objects,
+    // each reference given up once.
+    unsafe {
+        let mut factory = std::ptr::null_mut();
+        let hr = crate::DllGetClassObject(&GUID::from_u128(APO_CLSID), &IClassFactory::IID, &mut factory);
+        assert_eq!(hr, S_OK);
+        let factory = IClassFactory::from_raw(factory);
+        let create = factory.vtable().CreateInstance;
+        let mut own = std::ptr::null_mut();
+        // As part of another object, only its own IUnknown may be asked for.
+        let hr = create(factory.as_raw(), outer_ptr, &IAudioProcessingObject::IID, &mut own);
+        assert_eq!(hr, CLASS_E_NOAGGREGATION);
+        assert_eq!(create(factory.as_raw(), outer_ptr, &IUnknown::IID, &mut own), S_OK);
+        outer.inner.store(own, Relaxed);
+        let own_vtbl = &**(own as *const *const IUnknown_Vtbl);
+        assert_eq!(refs(), 1, "the APO does not hold the object it is part of");
+
+        // Asked through its own IUnknown, it hands out its interfaces, each
+        // holding the outer object.
+        let mut apo = std::ptr::null_mut();
+        assert_eq!(
+            (own_vtbl.QueryInterface)(own, &IAudioProcessingObject::IID, &mut apo),
+            S_OK
+        );
+        assert_eq!(refs(), 2);
+        let apo = IAudioProcessingObject::from_raw(apo);
+        // Through those, the outer object answers: it is the identity.
+        let unknown: IUnknown = apo.cast().unwrap();
+        assert_eq!(unknown.as_raw(), outer_ptr);
+        let rt: IAudioProcessingObjectRT = apo.cast().unwrap();
+        let effects: IAudioSystemEffects2 = rt.cast().unwrap();
+        assert_eq!(refs(), 5);
+        drop((unknown, rt, effects));
+        assert_eq!(refs(), 2);
+        // And it works through them.
+        let properties = apo.GetRegistrationProperties().unwrap();
+        assert_eq!((*properties).clsid, GUID::from_u128(APO_CLSID));
+        CoTaskMemFree(Some(properties as *const c_void));
+        drop(apo);
+        assert_eq!(refs(), 1);
+
+        // Its own IUnknown is itself.
+        let mut again = std::ptr::null_mut();
+        assert_eq!((own_vtbl.QueryInterface)(own, &IUnknown::IID, &mut again), S_OK);
+        assert_eq!(again, own);
+        assert_eq!((own_vtbl.Release)(own), 1);
+        // The outer object lets go of it, and it is gone.
+        assert_eq!((own_vtbl.Release)(own), 0);
+        assert_eq!(refs(), 1);
+    }
 }
 
 #[test]
