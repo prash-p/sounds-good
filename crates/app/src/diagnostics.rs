@@ -232,6 +232,7 @@ fn report_with(settings: &Settings, live: Option<&Shared>, devices: &str) -> Str
                 Status::Starting => "starting".to_string(),
                 Status::Running(route) => format!("running: {route}"),
                 Status::Error(message) => format!("error: {message}"),
+                Status::NeedsUser(message) => format!("waiting for the user: {message}"),
             };
             let _ = writeln!(out, "- **Status:** {status}");
             let rate = shared.sample_rate.load(Relaxed);
@@ -298,6 +299,13 @@ fn report_with(settings: &Settings, live: Option<&Shared>, devices: &str) -> Str
         );
     };
     fold(&mut out, "Devices", "text", devices);
+    #[cfg(windows)]
+    fold(
+        &mut out,
+        "Inside Windows' audio engine",
+        "text",
+        &crate::apo::system::report(),
+    );
     let settings_text = toml::to_string_pretty(settings).unwrap_or_else(|e| format!("(could not write: {e})"));
     fold(&mut out, "Settings", "toml", &settings_text);
     let log = recent_log();

@@ -146,13 +146,14 @@ fn supervise_with(mut run: impl FnMut() -> anyhow::Result<()>, shared: &Shared, 
             Ok(()) => break,
             Err(e) => {
                 log::warn!("audio route failed: {e:#}");
-                shared.set_status(Status::Error(format!("{e:#}")));
-                if e.downcast_ref::<NeedsUser>().is_some() {
+                if let Some(needs) = e.downcast_ref::<NeedsUser>() {
+                    shared.set_status(Status::NeedsUser(needs.0.clone()));
                     // Stay stopped, with the explanation up, until told
                     // otherwise.
                     while !stop.wait(Duration::from_secs(3600)) {}
                     break;
                 }
+                shared.set_status(Status::Error(format!("{e:#}")));
                 if stop.wait(retry_delay) {
                     break;
                 }
@@ -234,7 +235,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(runs.load(Relaxed), 1);
-        assert_eq!(shared.status(), Status::Error("allow it in the settings".into()));
+        assert_eq!(shared.status(), Status::NeedsUser("allow it in the settings".into()));
         stop.request();
         handle.join().unwrap();
         assert_eq!(runs.load(Relaxed), 1);

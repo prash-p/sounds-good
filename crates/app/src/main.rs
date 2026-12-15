@@ -111,7 +111,7 @@ struct RunArgs {
     /// Preset to use: leveling, gentle, movie or night [default: saved settings]
     #[arg(long)]
     preset: Option<String>,
-    /// Routing method: auto, pipewire, tap or devices [default: saved settings]
+    /// Routing method: auto, pipewire, tap, devices or apo [default: saved settings]
     #[arg(long)]
     route: Option<String>,
     /// Device to capture from (an id from `sounds-good devices`)
@@ -162,7 +162,8 @@ fn parse_route(name: &str) -> anyhow::Result<Route> {
         "pipewire" => Route::PipeWire,
         "tap" => Route::Tap,
         "devices" => Route::Devices,
-        other => bail!("unknown route \"{other}\" (auto, pipewire, tap, devices)"),
+        "apo" => Route::Apo,
+        other => bail!("unknown route \"{other}\" (auto, pipewire, tap, devices, apo)"),
     })
 }
 
@@ -262,14 +263,7 @@ fn apo_command(command: ApoCommand) -> anyhow::Result<()> {
 
     let (verb, devices, report) = match command {
         ApoCommand::Status => {
-            let status = system::status()?;
-            let mapping = sounds_good_link::file::link_path()
-                .ok()
-                .and_then(|path| sounds_good_link::file::Mapping::open(&path, false).ok());
-            print!(
-                "{}",
-                system::status_text(&status, mapping.as_ref().and_then(|m| m.region()))
-            );
+            print!("{}", system::report());
             return Ok(());
         }
         ApoCommand::Install { devices, report } => ("install", devices, report),
@@ -391,7 +385,7 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
         if status != last_status {
             match &status {
                 Status::Running(route) => eprintln!("\nrunning: {route}"),
-                Status::Error(message) => eprintln!("\nerror: {message}"),
+                Status::Error(message) | Status::NeedsUser(message) => eprintln!("\nerror: {message}"),
                 Status::Starting | Status::Stopped => {}
             }
             last_status = status;
