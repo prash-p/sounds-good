@@ -176,6 +176,22 @@ pub struct Shared {
     /// Counts processed blocks; lets the UI see that audio is alive.
     pub blocks: AtomicU64,
     status: Mutex<Status>,
+    /// Where the sound goes and where it comes from, for automatic presets.
+    whereabouts: Mutex<Whereabouts>,
+    /// Whether anyone wants to know which apps are playing. Routes that
+    /// have to poll for them only do so while this is set.
+    pub apps_wanted: AtomicBool,
+}
+
+/// What the route knows about where the sound goes and where it comes from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Whereabouts {
+    /// The name of the output device the sound was last played on. Kept
+    /// while the route sets itself up again, so that the presets do not
+    /// switch back and forth meanwhile.
+    pub output: Option<String>,
+    /// The apps playing into the route, or `None` where it cannot tell.
+    pub apps: Option<Vec<String>>,
 }
 
 impl Shared {
@@ -195,6 +211,8 @@ impl Shared {
             dropouts: AtomicU32::new(0),
             blocks: AtomicU64::new(0),
             status: Mutex::new(Status::Stopped),
+            whereabouts: Mutex::new(Whereabouts::default()),
+            apps_wanted: AtomicBool::new(false),
         };
         s.set_params(params);
         s.publish_meters(&Meters::default());
@@ -288,6 +306,27 @@ impl Shared {
     pub fn set_status(&self, status: Status) {
         if let Ok(mut s) = self.status.lock() {
             *s = status;
+        }
+    }
+
+    pub fn whereabouts(&self) -> Whereabouts {
+        self.whereabouts.lock().map(|w| w.clone()).unwrap_or_default()
+    }
+
+    /// Not for audio threads (takes a lock).
+    pub fn set_output_name(&self, name: &str) {
+        if let Ok(mut w) = self.whereabouts.lock() {
+            if w.output.as_deref() != Some(name) {
+                log::info!("playing on \"{name}\"");
+                w.output = Some(name.to_string());
+            }
+        }
+    }
+
+    /// Not for audio threads (takes a lock). `None`: the route cannot tell.
+    pub fn set_playing_apps(&self, apps: Option<Vec<String>>) {
+        if let Ok(mut w) = self.whereabouts.lock() {
+            w.apps = apps;
         }
     }
 

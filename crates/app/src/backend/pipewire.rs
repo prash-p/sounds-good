@@ -15,7 +15,8 @@
 //! through it; the previous default is restored on exit.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +54,14 @@ struct Sink {
     description: String,
 }
 
+/// A stream that plays sound: an app.
+struct Player {
+    name: String,
+    running: bool,
+    _node: pw::node::Node,
+    _listener: pw::node::NodeListener,
+}
+
 /// What we learn from the registry and the metadata object.
 #[derive(Default)]
 struct Graph {
@@ -66,9 +75,54 @@ struct Graph {
     /// Whether to claim the default as soon as that is possible.
     make_default: bool,
     made_default: bool,
+
+    /// While running: where to tell which device we play on and which apps
+    /// play into us. The rest is only followed then.
+    shared: Option<Arc<Shared>>,
+    own_sink: Option<u32>,
+    own_output: Option<u32>,
+    /// Links between nodes: link id to (from node, to node).
+    links: HashMap<u32, (u32, u32)>,
+    players: HashMap<u32, Player>,
+    /// What was last told.
+    told: Option<(Option<String>, Vec<String>)>,
 }
 
 impl Graph {
+    /// Tells `shared` where our output is linked to and which apps are
+    /// playing into our sink, if that changed.
+    fn tell(&mut self) {
+        let Some(shared) = &self.shared else { return };
+        let output = self
+            .own_output
+            .and_then(|me| self.links.values().find(|(from, _)| *from == me))
+            .and_then(|(_, to)| self.sinks.iter().find(|s| s.id == *to))
+            .map(|s| s.description.clone());
+        let mut apps: Vec<String> = Vec::new();
+        if let Some(me) = self.own_sink {
+            for (from, to) in self.links.values() {
+                match self.players.get(from) {
+                    Some(player) if *to == me && player.running && !apps.contains(&player.name) => {
+                        apps.push(player.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        apps.sort();
+        let now = (output, apps);
+        if self.told.as_ref() != Some(&now) {
+            if self.told.as_ref().is_none_or(|(_, apps)| *apps != now.1) {
+                log::debug!("apps playing: {:?}", now.1);
+            }
+            if let Some(output) = &now.0 {
+                shared.set_output_name(output);
+            }
+            shared.set_playing_apps(Some(now.1.clone()));
+            self.told = Some(now);
+        }
+    }
+
     fn claim_default(&mut self) {
         if !self.make_default || self.made_default || !self.own_sink_seen {
             return;
@@ -84,6 +138,49 @@ impl Graph {
             log::info!("made \"{SINK_DESCRIPTION}\" the default output");
         }
     }
+}
+
+/// Follows whether an app's stream is playing, and its name.
+fn follow_player(
+    registry: &pw::registry::RegistryRc,
+    global: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>,
+    fallback: String,
+    graph: &Rc<RefCell<Graph>>,
+) {
+    let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
+        return;
+    };
+    let id = global.id;
+    let weak: Weak<RefCell<Graph>> = Rc::downgrade(graph);
+    let listener = node
+        .add_listener_local()
+        .info(move |info| {
+            let Some(graph) = weak.upgrade() else { return };
+            let Ok(mut graph) = graph.try_borrow_mut() else { return };
+            let running = matches!(info.state(), pw::node::NodeState::Running);
+            let name = info.props().and_then(|p| {
+                p.get("application.name")
+                    .or_else(|| p.get("application.process.binary"))
+                    .map(str::to_string)
+            });
+            if let Some(player) = graph.players.get_mut(&id) {
+                player.running = running;
+                if let Some(name) = name {
+                    player.name = name;
+                }
+            }
+            graph.tell();
+        })
+        .register();
+    graph.borrow_mut().players.insert(
+        id,
+        Player {
+            name: fallback,
+            running: false,
+            _node: node,
+            _listener: listener,
+        },
+    );
 }
 
 /// Extracts `name` from the `{"name":"..."}` JSON used by default metadata.
@@ -127,14 +224,33 @@ impl Connection {
                 let Some(props) = global.props else { return };
                 match global.type_ {
                     pw::types::ObjectType::Node => {
-                        if props.get("media.class") != Some("Audio/Sink") {
+                        let class = props.get("media.class");
+                        let name = props.get("node.name");
+                        if class == Some("Stream/Output/Audio") {
+                            if name == Some(OUTPUT_NAME) {
+                                let mut graph = g.borrow_mut();
+                                graph.own_output = Some(global.id);
+                                graph.tell();
+                            } else if g.borrow().shared.is_some() {
+                                let fallback = props
+                                    .get("application.name")
+                                    .or(name)
+                                    .unwrap_or("Unknown app")
+                                    .to_string();
+                                follow_player(&reg, global, fallback, &g);
+                            }
                             return;
                         }
-                        let Some(name) = props.get("node.name") else { return };
+                        if class != Some("Audio/Sink") {
+                            return;
+                        }
+                        let Some(name) = name else { return };
                         let mut graph = g.borrow_mut();
                         if name == SINK_NAME {
                             graph.own_sink_seen = true;
+                            graph.own_sink = Some(global.id);
                             graph.claim_default();
+                            graph.tell();
                             return;
                         }
                         let description = props
@@ -146,6 +262,15 @@ impl Connection {
                             name: name.to_string(),
                             description: description.to_string(),
                         });
+                        graph.tell();
+                    }
+                    pw::types::ObjectType::Link => {
+                        let node = |key: &str| props.get(key).and_then(|v| v.parse::<u32>().ok());
+                        if let (Some(from), Some(to)) = (node("link.output.node"), node("link.input.node")) {
+                            let mut graph = g.borrow_mut();
+                            graph.links.insert(global.id, (from, to));
+                            graph.tell();
+                        }
                     }
                     pw::types::ObjectType::Metadata => {
                         if props.get("metadata.name") != Some("default") {
@@ -180,7 +305,17 @@ impl Connection {
                 }
             })
             .global_remove(move |id| {
-                g_remove.borrow_mut().sinks.retain(|s| s.id != id);
+                let mut graph = g_remove.borrow_mut();
+                graph.sinks.retain(|s| s.id != id);
+                graph.links.remove(&id);
+                graph.players.remove(&id);
+                if graph.own_sink == Some(id) {
+                    graph.own_sink = None;
+                }
+                if graph.own_output == Some(id) {
+                    graph.own_output = None;
+                }
+                graph.tell();
             })
             .register();
 
@@ -326,6 +461,7 @@ fn parse_rate(param: &spa::pod::Pod) -> Option<u32> {
 
 pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyhow::Result<()> {
     let conn = Connection::open(settings.make_default)?;
+    conn.graph.borrow_mut().shared = Some(shared.clone());
     conn.roundtrip()?;
     conn.roundtrip()?;
 
@@ -346,6 +482,7 @@ pub fn run(settings: &Settings, shared: &Arc<Shared>, stop: &Arc<Stop>) -> anyho
                 .iter()
                 .find(|s| &s.name == wanted)
                 .ok_or_else(|| anyhow!("the output device is not connected"))?;
+            shared.set_output_name(&sink.description);
             Some((sink.name.clone(), sink.description.clone()))
         }
         None => None,

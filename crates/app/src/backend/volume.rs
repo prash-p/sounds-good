@@ -58,8 +58,13 @@ mod imp {
         static COM: Com = Com::new();
     }
 
-    pub fn default_output() -> Option<SourceVolume> {
+    /// Makes sure COM can be used on this thread.
+    pub fn init_com() {
         COM.with(|_| ());
+    }
+
+    pub fn default_output() -> Option<SourceVolume> {
+        init_com();
         // SAFETY: COM is initialised on this thread; every interface is
         // used on the thread that obtained it and released when dropped.
         unsafe {
@@ -74,6 +79,9 @@ mod imp {
         }
     }
 }
+
+#[cfg(windows)]
+pub(super) use imp::init_com;
 
 #[cfg(target_os = "macos")]
 mod imp {

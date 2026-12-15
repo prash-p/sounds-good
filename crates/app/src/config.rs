@@ -6,6 +6,8 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sounds_good_dsp::{Params, Preset};
 
+use crate::profiles::Profiles;
+
 /// How system audio is routed through the processor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +60,8 @@ pub struct Settings {
     /// Whether closing the window leaves the processing running, with the
     /// app in the tray (or, without one, reachable by opening it again).
     pub keep_running: bool,
+    /// Presets picked automatically by output device, app and time of day.
+    pub profiles: Profiles,
 }
 
 impl Default for Settings {
@@ -73,6 +77,7 @@ impl Default for Settings {
             make_default: true,
             autostart: true,
             keep_running: true,
+            profiles: Profiles::default(),
         }
     }
 }
@@ -198,6 +203,14 @@ mod tests {
             volume_db: -6.0,
             route: Route::Devices,
             capture_device: Some("WASAPI:{abc}".into()),
+            profiles: Profiles {
+                enabled: true,
+                rules: vec![crate::profiles::Rule {
+                    output: Some("Headphones".into()),
+                    between: Some(["22:00".parse().unwrap(), "07:00".parse().unwrap()]),
+                    ..crate::profiles::Rule::new(Preset::Night)
+                }],
+            },
             ..Settings::default()
         };
         let text = toml::to_string_pretty(&s).unwrap();

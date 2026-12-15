@@ -7,6 +7,8 @@
 #   * sound played into it arrives at the speakers delayed by exactly the
 #     limiter look-ahead and nothing else,
 #   * quiet material is raised and loud material never exceeds the ceiling,
+#   * the app knows which device it plays on and which apps play into it
+#     (for automatic presets),
 #   * the previous default device is restored on exit.
 #
 # Needs: pipewire, pipewire-pulse, wireplumber, pulseaudio-utils, dbus, python3.
@@ -69,7 +71,7 @@ wait_for "the fake speakers to be created" \
 wait_for "the fake speakers to become the default" \
     sh -c 'pactl set-default-sink fake_speakers && pactl get-default-sink | grep -qx fake_speakers'
 
-start app env RUST_LOG=info "$BIN" run --quiet
+start app env RUST_LOG=info,sounds_good::backend::pipewire=debug "$BIN" run --quiet
 APP=${PIDS[-1]}
 wait_for "the Sounds Good device" sh -c 'pactl list short sinks | grep -q sounds-good'
 wait_for "Sounds Good to become the default" sh -c 'pactl get-default-sink | grep -qx sounds-good'
@@ -151,6 +153,12 @@ check(-3 < peak <= -0.99, f"loud onset peaks at {peak:.2f} dBFS (ceiling -1)")
 check(gain < -6, f"loud sound lowered by {-gain:.1f} dB")
 sys.exit(0 if ok else 1)
 PY
+
+grep -q 'playing on "' "$WORK/app.log" && ! grep -q 'playing on "Sounds Good"' "$WORK/app.log" \
+    || fail "the device played on was not found"
+echo "ok: $(grep -o 'playing on ".*"' "$WORK/app.log" | head -n 1)"
+grep -q 'apps playing: \["' "$WORK/app.log" || fail "the player was not seen playing"
+echo "ok: $(grep -o 'apps playing: \[".*' "$WORK/app.log" | head -n 1)"
 
 kill -INT "$APP"
 for _ in $(seq 50); do kill -0 "$APP" 2>/dev/null || break; sleep 0.1; done

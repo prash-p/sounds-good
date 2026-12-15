@@ -16,6 +16,7 @@ use crate::config::{Route, Settings};
 use crate::diagnostics;
 use crate::engine::Engine;
 use crate::login;
+use crate::profiles::{Automatic, Rule, Situation, TimeOfDay};
 use crate::shared::{Shared, Status};
 use crate::tray::{self, Tray, TrayState};
 
@@ -37,6 +38,11 @@ const WINDOWLESS_INTERVAL: Duration = Duration::from_secs(1);
 const HIDES_WINDOW: bool = cfg!(not(target_os = "linux"));
 /// No audio blocks for this long means nothing is playing.
 const IDLE_AFTER: Duration = Duration::from_millis(400);
+/// How often the rules for automatic presets are checked.
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
+/// An app counts as playing for this long after it was last seen playing,
+/// so that a pause between two songs does not switch the preset.
+const APP_LINGER: Duration = Duration::from_secs(5);
 /// Loudness range of the graph, LUFS.
 const GRAPH_MIN: f32 = -60.0;
 const GRAPH_MAX: f32 = 0.0;
@@ -141,16 +147,23 @@ struct Core {
     tray: Option<Tray>,
     /// What the tray icon shows now.
     tray_shows: Option<TrayState>,
+
+    /// Automatic presets: the rule in force and the settings it gave.
+    auto: Automatic,
+    /// The situation the rules were last checked against.
+    situation: Situation,
+    followed_at: Option<Instant>,
+    /// Apps seen playing lately, and when they were last seen.
+    recent_apps: Vec<(String, Instant)>,
+    /// The rules are on screen: show which apps are playing.
+    rules_shown: bool,
 }
 
 impl Core {
     fn new(settings: Settings, start: bool) -> Self {
         let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
-        let mut engine = Engine::new(shared.clone());
-        if start {
-            engine.start(settings.clone());
-        }
-        Self {
+        let engine = Engine::new(shared.clone());
+        let mut core = Self {
             settings,
             shared,
             engine,
@@ -158,7 +171,72 @@ impl Core {
             save_error: None,
             tray: None,
             tray_shows: None,
+            auto: Automatic::default(),
+            situation: Situation::default(),
+            followed_at: None,
+            recent_apps: Vec::new(),
+            rules_shown: false,
+        };
+        // Rules by time of day can apply from the start.
+        core.follow();
+        if start {
+            core.engine.start(core.settings.clone());
         }
+        core
+    }
+
+    /// The sound settings in force: an automatic preset's, or the user's.
+    fn params(&self) -> &sounds_good_dsp::Params {
+        self.auto.in_force(&self.settings.params)
+    }
+
+    fn params_mut(&mut self) -> &mut sounds_good_dsp::Params {
+        self.auto.in_force_mut(&mut self.settings.params)
+    }
+
+    /// What is going on, as far as the rules ask.
+    fn look_around(&mut self) -> Situation {
+        let now = Instant::now();
+        let whereabouts = self.shared.whereabouts();
+        for app in whereabouts.apps.iter().flatten() {
+            match self.recent_apps.iter_mut().find(|(name, _)| name == app) {
+                Some(entry) => entry.1 = now,
+                None => self.recent_apps.push((app.clone(), now)),
+            }
+        }
+        self.recent_apps
+            .retain(|(_, seen)| now.duration_since(*seen) < APP_LINGER);
+        let apps = (whereabouts.apps.is_some() || !self.recent_apps.is_empty())
+            .then(|| self.recent_apps.iter().map(|(name, _)| name.clone()).collect());
+        Situation {
+            output: whereabouts.output,
+            apps,
+            time: TimeOfDay::now(),
+        }
+    }
+
+    /// Applies the rule that fits what is going on, if that changed.
+    fn follow(&mut self) {
+        if self.followed_at.is_some_and(|t| t.elapsed() < FOLLOW_INTERVAL) {
+            return;
+        }
+        self.followed_at = Some(Instant::now());
+        let wanted = self.settings.profiles.need_apps() || self.rules_shown;
+        self.shared.apps_wanted.store(wanted, Relaxed);
+        self.situation = self.look_around();
+        if self
+            .auto
+            .follow(&self.settings.profiles, &self.situation, &self.settings.params)
+        {
+            self.shared.set_params(self.params());
+        }
+    }
+
+    /// After the rules were changed: check them again now.
+    fn rules_changed(&mut self) {
+        self.mark_unsaved();
+        self.followed_at = None;
+        self.follow();
     }
 
     fn start_tray(&mut self, remote: &Remote) {
@@ -174,8 +252,10 @@ impl Core {
     }
 
     fn params_changed(&mut self) {
-        self.settings.params = self.settings.params.sanitized();
-        self.shared.set_params(&self.settings.params);
+        let sanitized = self.params().sanitized();
+        *self.params_mut() = sanitized;
+        self.auto.keep_shared_settings(&mut self.settings.params);
+        self.shared.set_params(self.params());
         self.mark_unsaved();
     }
 
@@ -186,24 +266,24 @@ impl Core {
 
     /// Processing the sound, as opposed to switched off or stopped.
     fn is_processing(&self) -> bool {
-        self.settings.params.enabled && self.engine.is_running()
+        self.params().enabled && self.engine.is_running()
     }
 
     fn apply(&mut self, command: Command) {
         match command {
             Command::Toggle if self.is_processing() => {
-                self.settings.params.enabled = false;
+                self.params_mut().enabled = false;
                 self.params_changed();
             }
             Command::Toggle => {
-                self.settings.params.enabled = true;
+                self.params_mut().enabled = true;
                 self.params_changed();
                 if !self.engine.is_running() {
                     self.engine.start(self.settings.clone());
                 }
             }
             Command::Preset(preset) => {
-                self.settings.params.apply_preset(preset);
+                self.params_mut().apply_preset(preset);
                 self.params_changed();
             }
             Command::Show | Command::Quit => {}
@@ -212,13 +292,14 @@ impl Core {
     }
 
     fn tray_state(&self) -> TrayState {
-        let preset = self.settings.params.matching_preset();
+        let preset = self.params().matching_preset();
+        let automatic = if self.auto.rule().is_some() { " (automatic)" } else { "" };
         let status = match self.shared.status() {
             Status::Stopped => "Stopped".to_string(),
             Status::Starting => "Starting…".to_string(),
             Status::Error(message) => format!("{message}. Trying again…"),
-            Status::Running(_) if !self.settings.params.enabled => "Off".to_string(),
-            Status::Running(_) => format!("On: {}", preset.map_or("custom settings", |p| p.name())),
+            Status::Running(_) if !self.params().enabled => "Off".to_string(),
+            Status::Running(_) => format!("On: {}{automatic}", preset.map_or("custom settings", |p| p.name())),
         };
         TrayState {
             on: self.is_processing(),
@@ -242,6 +323,7 @@ impl Core {
 
     /// Housekeeping, with or without a window.
     fn tick(&mut self) {
+        self.follow();
         if self.unsaved_since.is_some_and(|t| t.elapsed() >= SAVE_DELAY) {
             self.save_now();
         }
@@ -404,12 +486,12 @@ impl<'a> App<'a> {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Sounds Good").size(24.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut on = self.core.settings.params.enabled;
+                let mut on = self.core.params().enabled;
                 if toggle(ui, &mut on)
                     .on_hover_text("Switch the processing on or off")
                     .changed()
                 {
-                    self.core.settings.params.enabled = on;
+                    self.core.params_mut().enabled = on;
                     self.core.params_changed();
                 }
                 ui.label(if on { "On" } else { "Off" });
@@ -449,7 +531,7 @@ impl<'a> App<'a> {
     }
 
     fn presets(&mut self, ui: &mut egui::Ui) {
-        let current = self.core.settings.params.matching_preset();
+        let current = self.core.params().matching_preset();
         ui.columns(Preset::ALL.len(), |columns| {
             for (column, preset) in columns.iter_mut().zip(Preset::ALL) {
                 let selected = current == Some(preset);
@@ -462,7 +544,7 @@ impl<'a> App<'a> {
                     .inner
                     .on_hover_text(preset.description());
                 if response.clicked() {
-                    self.core.settings.params.apply_preset(preset);
+                    self.core.params_mut().apply_preset(preset);
                     self.core.params_changed();
                 }
             }
@@ -471,6 +553,17 @@ impl<'a> App<'a> {
             Some(preset) => preset.description().to_string(),
             None => "Custom settings".to_string(),
         });
+        if let Some((index, rule)) = self.core.auto.rule() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.colored_label(OK_COLOR, "Automatic: ");
+                ui.weak(format!(
+                    "rule {} applies ({}). A preset picked now lasts until it stops applying.",
+                    index + 1,
+                    rule.conditions()
+                ));
+            });
+        }
     }
 
     fn graph(&self, ui: &mut egui::Ui) {
@@ -502,7 +595,7 @@ impl<'a> App<'a> {
             );
         }
         // The level the leveler steers towards.
-        let target = self.core.settings.params.target_lufs;
+        let target = self.core.params().target_lufs;
         painter.hline(
             rect.x_range(),
             y_of(target),
@@ -593,7 +686,7 @@ impl<'a> App<'a> {
 
                 ui.label("Loudness")
                     .on_hover_text("The level everything is brought towards. Raise it if things are too quiet overall");
-                let mut target = self.core.settings.params.target_lufs;
+                let mut target = self.core.params().target_lufs;
                 if ui
                     .add(
                         egui::Slider::new(&mut target, -32.0..=-10.0)
@@ -602,7 +695,7 @@ impl<'a> App<'a> {
                     )
                     .changed()
                 {
-                    self.core.settings.params.target_lufs = target;
+                    self.core.params_mut().target_lufs = target;
                     self.core.params_changed();
                 }
                 ui.end_row();
@@ -632,7 +725,7 @@ impl<'a> App<'a> {
             changed
         }
 
-        let mut p = self.core.settings.params;
+        let mut p = *self.core.params();
         let mut changed = false;
         ui.spacing_mut().slider_width = (ui.available_width() - 250.0).max(100.0);
         egui::Grid::new("advanced")
@@ -810,7 +903,7 @@ impl<'a> App<'a> {
                 );
             });
         if changed {
-            self.core.settings.params = p;
+            *self.core.params_mut() = p;
             self.core.params_changed();
         }
     }
@@ -927,6 +1020,115 @@ impl<'a> App<'a> {
 }
 
 impl App<'_> {
+    fn automatic(&mut self, ui: &mut egui::Ui) {
+        self.core.rules_shown = true;
+        let mut outputs: Vec<String> = match self.devices() {
+            Ok(list) => list.outputs.iter().map(|d| d.name.clone()).collect(),
+            Err(_) => Vec::new(),
+        };
+        let situation = self.core.situation.clone();
+        if let Some(output) = &situation.output {
+            if !outputs.contains(output) {
+                outputs.insert(0, output.clone());
+            }
+        }
+        let active = self.core.auto.rule().map(|(i, _)| i);
+        let mut profiles = self.core.settings.profiles.clone();
+
+        ui.checkbox(&mut profiles.enabled, "Pick presets automatically");
+        ui.weak(
+            "By the device the sound plays on, the app playing and the time of day. The first rule whose \
+             conditions all hold picks the preset; when none does, your own choice applies.",
+        );
+        ui.add_space(4.0);
+        let mut remove = None;
+        let mut swap = None;
+        let count = profiles.rules.len();
+        ui.add_enabled_ui(profiles.enabled, |ui| {
+            for (i, rule) in profiles.rules.iter_mut().enumerate() {
+                ui.push_id(i, |ui| {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}.", i + 1));
+                            egui::ComboBox::from_id_salt("preset")
+                                .selected_text(rule.preset.name())
+                                .show_ui(ui, |ui| {
+                                    for preset in Preset::ALL {
+                                        ui.selectable_value(&mut rule.preset, preset, preset.name());
+                                    }
+                                });
+                            if active == Some(i) {
+                                ui.colored_label(OK_COLOR, "applies now");
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").on_hover_text("Remove this rule").clicked() {
+                                    remove = Some(i);
+                                }
+                                if ui
+                                    .add_enabled(i + 1 < count, egui::Button::new("Later").small())
+                                    .on_hover_text("Try this rule after the next one")
+                                    .clicked()
+                                {
+                                    swap = Some(i);
+                                }
+                                if ui
+                                    .add_enabled(i > 0, egui::Button::new("Earlier").small())
+                                    .on_hover_text("Try this rule before the one above")
+                                    .clicked()
+                                {
+                                    swap = Some(i - 1);
+                                }
+                            });
+                        });
+                        rule_conditions(ui, rule, &outputs, &situation);
+                    });
+                });
+            }
+            if ui
+                .button("Add a rule")
+                .on_hover_text("Starts as \"this preset on this device\"; change it from there")
+                .clicked()
+            {
+                let preset = self.core.params().matching_preset().unwrap_or(Preset::Gentle);
+                profiles.rules.push(Rule {
+                    output: situation.output.clone(),
+                    ..Rule::new(preset)
+                });
+            }
+        });
+        if let Some(i) = remove {
+            profiles.rules.remove(i);
+        }
+        if let Some(i) = swap {
+            profiles.rules.swap(i, i + 1);
+        }
+
+        ui.add_space(4.0);
+        let mut now = Vec::new();
+        if let Some(time) = situation.time {
+            now.push(time.to_string());
+        }
+        if let Some(output) = &situation.output {
+            now.push(format!("playing on {output}"));
+        }
+        match &situation.apps {
+            Some(apps) if apps.is_empty() => now.push("no app playing".to_string()),
+            Some(apps) => now.push(format!("playing: {}", apps.join(", "))),
+            None if self.core.engine.is_running() => {
+                now.push("this way of routing cannot tell which apps are playing".to_string());
+            }
+            None => {}
+        }
+        if !now.is_empty() {
+            ui.weak(format!("Now: {}", now.join(" · ")));
+        }
+
+        if profiles != self.core.settings.profiles {
+            self.core.settings.profiles = profiles;
+            self.core.rules_changed();
+        }
+    }
+
     fn help(&mut self, ui: &mut egui::Ui) {
         let repository = env!("CARGO_PKG_REPOSITORY");
         ui.horizontal_wrapped(|ui| {
@@ -1090,6 +1292,7 @@ impl eframe::App for App<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.core.rules_shown = false;
         if self.hidden {
             return;
         }
@@ -1110,6 +1313,7 @@ impl eframe::App for App<'_> {
                 self.main_controls(ui);
                 ui.add_space(8.0);
                 egui::CollapsingHeader::new("Fine tuning").show(ui, |ui| self.advanced(ui));
+                egui::CollapsingHeader::new("Automatic presets").show(ui, |ui| self.automatic(ui));
                 egui::CollapsingHeader::new("Devices and routing").show(ui, |ui| self.routing(ui));
                 egui::CollapsingHeader::new("Startup and background").show(ui, |ui| self.startup(ui));
                 egui::CollapsingHeader::new("Help").show(ui, |ui| self.help(ui));
@@ -1173,6 +1377,139 @@ fn device_picker(ui: &mut egui::Ui, id: &str, selection: &mut Option<String>, de
                 ui.selectable_value(selection, Some(device.id.clone()), name_of(device));
             }
         });
+}
+
+/// The conditions of one rule for automatic presets, each with a box to
+/// switch it on.
+fn rule_conditions(ui: &mut egui::Ui, rule: &mut Rule, outputs: &[String], situation: &Situation) {
+    egui::Grid::new("conditions")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            let mut on = rule.output.is_some();
+            if ui
+                .checkbox(&mut on, "Playing on")
+                .on_hover_text("While the sound plays on this device")
+                .changed()
+            {
+                rule.output = on.then(|| {
+                    situation
+                        .output
+                        .clone()
+                        .or_else(|| outputs.first().cloned())
+                        .unwrap_or_default()
+                });
+            }
+            ui.add_enabled_ui(on, |ui| {
+                let current = rule.output.clone().unwrap_or_default();
+                let mut names = outputs.to_vec();
+                if !current.is_empty() && !names.contains(&current) {
+                    names.push(current.clone());
+                }
+                egui::ComboBox::from_id_salt("output")
+                    .selected_text(current.as_str())
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for name in names {
+                            if ui.selectable_label(current == name, name.as_str()).clicked() {
+                                rule.output = Some(name);
+                            }
+                        }
+                    });
+            });
+            ui.end_row();
+
+            let mut on = rule.app.is_some();
+            if ui
+                .checkbox(&mut on, "While playing")
+                .on_hover_text(
+                    "While this app plays sound. Part of its name is enough, in any case: \
+                     \"chrome\" also finds \"Google Chrome Helper\"",
+                )
+                .changed()
+            {
+                rule.app = on.then(|| {
+                    situation
+                        .apps
+                        .as_ref()
+                        .and_then(|apps| apps.first().cloned())
+                        .unwrap_or_default()
+                });
+            }
+            ui.add_enabled_ui(on, |ui| {
+                ui.horizontal(|ui| {
+                    let mut text = rule.app.clone().unwrap_or_default();
+                    let edit = egui::TextEdit::singleline(&mut text)
+                        .hint_text("app name")
+                        .desired_width(130.0);
+                    if ui.add(edit).changed() && on {
+                        rule.app = Some(text);
+                    }
+                    let playing = situation.apps.clone().unwrap_or_default();
+                    ui.add_enabled_ui(!playing.is_empty(), |ui| {
+                        ui.menu_button("Playing now…", |ui| {
+                            for app in &playing {
+                                if ui.button(app.as_str()).clicked() {
+                                    rule.app = Some(app.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+            ui.end_row();
+
+            let mut on = rule.between.is_some();
+            let evening = [TimeOfDay::new(22, 0), TimeOfDay::new(7, 0)];
+            if ui
+                .checkbox(&mut on, "From")
+                .on_hover_text("Between these times of day")
+                .changed()
+            {
+                rule.between = on.then_some(evening);
+            }
+            ui.add_enabled_ui(on, |ui| {
+                ui.horizontal(|ui| {
+                    let [mut from, mut to] = rule.between.unwrap_or(evening);
+                    let mut changed = time_picker(ui, &mut from);
+                    ui.label("to");
+                    changed |= time_picker(ui, &mut to);
+                    if on && changed {
+                        rule.between = Some([from, to]);
+                    }
+                });
+            });
+            ui.end_row();
+        });
+}
+
+/// Hours and minutes.
+fn time_picker(ui: &mut egui::Ui, time: &mut TimeOfDay) -> bool {
+    let mut hour = time.hour();
+    let mut minute = time.minute();
+    let two_digits = |v: f64, _| format!("{:02}", v as u16);
+    let mut changed = ui
+        .add(
+            egui::DragValue::new(&mut hour)
+                .range(0..=23)
+                .speed(0.1)
+                .custom_formatter(two_digits),
+        )
+        .changed();
+    ui.label(":");
+    changed |= ui
+        .add(
+            egui::DragValue::new(&mut minute)
+                .range(0..=59)
+                .speed(0.2)
+                .custom_formatter(two_digits),
+        )
+        .changed();
+    if changed {
+        *time = TimeOfDay::new(hour, minute);
+    }
+    changed
 }
 
 /// An on/off switch.
