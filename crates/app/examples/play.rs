@@ -1,7 +1,11 @@
 //! Test helper: plays a 16-bit WAV file on the default output device with a
 //! chosen IO buffer size, the way a low-latency application would.
 //!
-//! Usage: play FILE.wav|clicks:PERIOD-MS:SECONDS BUFFER-FRAMES   (0 frames: the device's default)
+//! Usage: play SOUND BUFFER-FRAMES   (0 frames: the device's default)
+//!
+//! SOUND is a WAV file at the device's rate and channel count, or
+//! `clicks:PERIOD-MS:SECONDS` (a 5 ms burst of 1 kHz every period), or
+//! `tone:HZ:DBFS:SECONDS` (a sine wave whose peaks are at DBFS).
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -13,7 +17,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let [_, source, buffer] = args.as_slice() else {
-        bail!("usage: play FILE.wav|clicks:PERIOD-MS:SECONDS BUFFER-FRAMES");
+        bail!("usage: play FILE.wav|clicks:PERIOD-MS:SECONDS|tone:HZ:DBFS:SECONDS BUFFER-FRAMES");
     };
     let buffer: u32 = buffer.parse().context("BUFFER-FRAMES")?;
 
@@ -41,6 +45,20 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     0.0
                 };
+                std::iter::repeat_n(v, channels)
+            })
+            .collect()
+    } else if let Some(spec) = source.strip_prefix("tone:") {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let [hz, dbfs, seconds] = parts.as_slice() else {
+            bail!("tone:HZ:DBFS:SECONDS");
+        };
+        let (hz, dbfs, seconds): (f32, f32, f32) = (hz.parse()?, dbfs.parse()?, seconds.parse()?);
+        let amplitude = 10f32.powf(dbfs / 20.0);
+        let frames = (rate as f32 * seconds) as usize;
+        (0..frames)
+            .flat_map(|i| {
+                let v = amplitude * (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin();
                 std::iter::repeat_n(v, channels)
             })
             .collect()

@@ -1,7 +1,10 @@
 # Reports the volume and mute state of the default output device and sets it
-# to full volume, unmuted. For test machines: a freshly installed virtual
-# cable can come up silent, and Windows applies an output's volume before a
-# loopback capture sees the sound.
+# to full volume, unmuted, or to the level given in dB. For test machines: a
+# freshly installed virtual cable can come up silent, and Windows applies an
+# output's volume before a loopback capture sees the sound.
+#
+# Usage: windows-volume.ps1 [-Db LEVEL]
+param([float]$Db = 0)
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -50,17 +53,23 @@ public static class DefaultOutput {
     public static string Describe() {
         float level; bool mute;
         IAudioEndpointVolume volume = Volume();
+        float db;
         Marshal.ThrowExceptionForHR(volume.GetMasterVolumeLevelScalar(out level));
+        Marshal.ThrowExceptionForHR(volume.GetMasterVolumeLevel(out db));
         Marshal.ThrowExceptionForHR(volume.GetMute(out mute));
-        return "volume " + Math.Round(level * 100) + " %, " + (mute ? "muted" : "not muted");
+        return "volume " + Math.Round(level * 100) + " % (" + Math.Round(db, 1) + " dB), " + (mute ? "muted" : "not muted");
     }
-    public static void Open() {
+    public static void Open(float db) {
         IAudioEndpointVolume volume = Volume();
-        Marshal.ThrowExceptionForHR(volume.SetMasterVolumeLevelScalar(1.0f, Guid.Empty));
+        if (db >= 0) {
+            Marshal.ThrowExceptionForHR(volume.SetMasterVolumeLevelScalar(1.0f, Guid.Empty));
+        } else {
+            Marshal.ThrowExceptionForHR(volume.SetMasterVolumeLevel(db, Guid.Empty));
+        }
         Marshal.ThrowExceptionForHR(volume.SetMute(false, Guid.Empty));
     }
 }
 '@
 Write-Host "default output before:" ([DefaultOutput]::Describe())
-[DefaultOutput]::Open()
+[DefaultOutput]::Open($Db)
 Write-Host "default output now:   " ([DefaultOutput]::Describe())

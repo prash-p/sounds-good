@@ -15,6 +15,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 sounds-good-link = { path = "../link" }
 
+[build-dependencies]
+# Name and version of the DLL (only used when building on Windows).
+winresource = { version = "0.1", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
