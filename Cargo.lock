@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "sounds-good"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3301,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "sounds-good-apo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "sounds-good-dsp",
  "sounds-good-link",
@@ -3312,14 +3312,14 @@ dependencies = [
 
 [[package]]
 name = "sounds-good-dsp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "sounds-good-link"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "sounds-good-dsp",
  "windows",

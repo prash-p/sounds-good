@@ -8,17 +8,10 @@ come down. See the [README](https://github.com/prash-p/sounds-good#readme) for t
   needs installing, and the sound is 1.5 ms late instead of 110–135 ms, as on Linux. The window
   sets it up for you, with one administrator prompt, and *Remove from Windows* takes it out
   again. The cable remains the way on Windows on ARM.
-- **Clearer dialogue.** A speech detector (Silero VAD, rewritten in Rust; about 0.3 % of one
-  processor core) listens all the time. While someone speaks, the speech range in the centre of
-  the sound is raised; with 5.1 or 7.1, the centre channel. The *Dialogue* meter shows it.
-- **The leveler follows the dialogue.** It brings speech to the target loudness and leaves the
-  music and ambience between lines where the mix put them, instead of turning them up too.
-- **Leveling preset.** One volume for videos, adverts and apps one after another, without
-  flattening scenes and songs.
-- **Automatic presets.** Rules pick the preset by output device, the app playing and the time of
-  day: Night on the laptop speakers after 22:00, Gentle on headphones, and so on.
-- **Surround on Linux.** The device can take 7.1 and mix it down to stereo with the dialogue
-  first, or keep all the channels for a surround system.
+
+**Coming from 0.3.0 on Windows?** The window offers the new way: click *Set it up*, then make
+your speakers or headphones Windows' output again instead of *CABLE Input* (the window has a
+button for the sound settings). VB-CABLE can stay installed, or be removed under *Settings › Apps*.
 
 ## Downloads
 
