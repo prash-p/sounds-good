@@ -191,6 +191,13 @@ fn source_volume_text(v: SourceVolume) -> String {
 
 /// The report. `live` is the running engine's state, if there is one.
 pub fn report(settings: &Settings, live: Option<&Shared>) -> String {
+    report_with(settings, live, &devices_text())
+}
+
+/// The report, with the list of devices given. (Tests give their own: on
+/// Windows, listing devices from short-lived test threads can leave the
+/// audio library's shared device enumerator unusable for the next test.)
+fn report_with(settings: &Settings, live: Option<&Shared>, devices: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "### Sounds Good diagnostics\n");
     let _ = writeln!(out, "- **Version:** {}", env!("CARGO_PKG_VERSION"));
@@ -266,7 +273,7 @@ pub fn report(settings: &Settings, live: Option<&Shared>) -> String {
             body.trim_end()
         );
     };
-    fold(&mut out, "Devices", "text", &devices_text());
+    fold(&mut out, "Devices", "text", devices);
     let settings_text = toml::to_string_pretty(settings).unwrap_or_else(|e| format!("(could not write: {e})"));
     fold(&mut out, "Settings", "toml", &settings_text);
     let log = recent_log();
@@ -284,14 +291,16 @@ mod tests {
     use super::*;
     use sounds_good_dsp::Params;
 
+    const DEVICES: &str = "Routes on this system (first is used for \"auto\"):\n  Testing\n";
+
     #[test]
     fn report_without_a_running_engine() {
-        let text = report(&Settings::default(), None);
+        let text = report_with(&Settings::default(), None, DEVICES);
         assert!(text.starts_with("### Sounds Good diagnostics"));
         assert!(text.contains("keeps running when closed: yes"));
         assert!(text.contains(env!("CARGO_PKG_VERSION")));
         assert!(text.contains("**Status:** not running"));
-        assert!(text.contains("<summary>Devices</summary>"));
+        assert!(text.contains("<summary>Devices</summary>\n\n```text\nRoutes on this system"));
         assert!(text.contains("<summary>Settings</summary>"));
         // The settings are there in full, so they can be read back.
         let start = text.find("```toml\n").unwrap() + 8;
@@ -314,7 +323,7 @@ mod tests {
             route: Route::Devices,
             ..Settings::default()
         };
-        let text = report(&settings, Some(&shared));
+        let text = report_with(&settings, Some(&shared), DEVICES);
         assert!(text.contains("**Status:** running: Testing"), "{text}");
         assert!(text.contains("48.0 kHz, 2 channels"), "{text}");
         assert!(text.contains("3 dropouts"), "{text}");
