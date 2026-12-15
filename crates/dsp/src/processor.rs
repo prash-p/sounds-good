@@ -1,7 +1,9 @@
 //! The complete processing chain.
 
 use crate::loudness::{power_to_lufs, KWeighting};
-use crate::{lin_to_db, smoothing_coef, Compressor, Leveler, Limiter, Params, MAX_CHANNELS};
+use crate::{
+    lin_to_db, smoothing_coef, Compressor, DialogueEnhancer, Leveler, Limiter, Params, SpeechDetector, MAX_CHANNELS,
+};
 
 /// The chain works through its input in pieces of at most this many frames.
 const MAX_BLOCK: usize = 256;
@@ -32,6 +34,10 @@ pub struct Meters {
     pub compressor_gain_db: f32,
     /// Gain reduction by the limiter, dB (≤ 0).
     pub limiter_gain_db: f32,
+    /// Whether someone is speaking.
+    pub speech: bool,
+    /// How much dialogue enhancement raises the speech range now, dB.
+    pub dialogue_boost_db: f32,
 }
 
 impl Default for Meters {
@@ -44,11 +50,14 @@ impl Default for Meters {
             leveler_gain_db: 0.0,
             compressor_gain_db: 0.0,
             limiter_gain_db: 0.0,
+            speech: false,
+            dialogue_boost_db: 0.0,
         }
     }
 }
 
-/// Leveler → compressor → limiter, with click-free bypass and metering.
+/// Speech detector, dialogue enhancer → leveler → compressor → limiter, with
+/// click-free bypass and metering.
 ///
 /// Create one per audio stream, call [`Processor::process`] from the audio
 /// callback, and [`Processor::set_params`] whenever settings change (it is
@@ -59,6 +68,8 @@ pub struct Processor {
     channels: usize,
     params: Params,
 
+    speech: SpeechDetector,
+    dialogue: DialogueEnhancer,
     leveler: Leveler,
     compressor: Compressor,
     limiter: Limiter,
@@ -101,6 +112,8 @@ impl Processor {
             sample_rate,
             channels,
             params: Params::default(),
+            speech: SpeechDetector::new(sample_rate, channels),
+            dialogue: DialogueEnhancer::new(sample_rate, channels),
             leveler: Leveler::new(sample_rate, channels),
             compressor: Compressor::new(sample_rate, channels),
             limiter,
@@ -143,6 +156,7 @@ impl Processor {
             // The limiter clears its delay line; keep the dry path in step.
             self.dry.fill(0.0);
         }
+        self.dialogue.set_params(&p);
         self.leveler.set_params(&p);
         self.compressor.set_params(&p);
         self.limiter.set_params(&p);
@@ -191,7 +205,23 @@ impl Processor {
 
         // The chain runs even while bypassed. That keeps its state current,
         // so switching it back in is seamless.
-        self.leveler.process(block);
+        //
+        // The speech detector's verdict steers the enhancer and the leveler.
+        // It changes after the frame that completes one of its analysis
+        // chunks, so the block is cut there: the result is then the same
+        // however the audio arrives in blocks.
+        let mut rest = &mut block[..];
+        while !rest.is_empty() {
+            let n = self.speech.frames_until_verdict().min(rest.len() / ch);
+            let (part, tail) = rest.split_at_mut(n * ch);
+            let speaking = self.speech.is_speech();
+            let since = self.speech.seconds_since_speech();
+            self.speech.process(part);
+            self.dialogue.process(part, speaking);
+            self.leveler.set_speech(speaking, since);
+            self.leveler.process(part);
+            rest = tail;
+        }
         self.compressor.process(block);
         self.limiter.process(block);
 
@@ -265,12 +295,16 @@ impl Processor {
             leveler_gain_db: if self.mix > 0.0 { self.leveler.gain_db() } else { 0.0 },
             compressor_gain_db: self.comp_gr_db,
             limiter_gain_db: self.lim_gr_db,
+            speech: self.speech.is_speech(),
+            dialogue_boost_db: if self.mix > 0.0 { self.dialogue.boost_db() } else { 0.0 },
         }
     }
 
     /// Clears all audio history (delay lines, detectors, gains). Settings
     /// are kept.
     pub fn reset(&mut self) {
+        self.speech.reset();
+        self.dialogue.reset();
         self.leveler.reset();
         self.compressor.reset();
         self.limiter.reset();
@@ -330,7 +364,8 @@ mod tests {
         assert!(before.range_lu > 15.0, "test signal too tame: {}", before.range_lu);
 
         let mut last_range = before.range_lu;
-        for preset in Preset::ALL {
+        // Leveling is meant to leave scenes alone; see the next test.
+        for preset in [Preset::Gentle, Preset::Movie, Preset::Night] {
             let mut p = Processor::new(SR, 2);
             p.set_params(&Params::preset(preset));
             let mut out = input.clone();
@@ -358,6 +393,63 @@ mod tests {
         }
         // Night mode leaves only a few LU.
         assert!(last_range < 6.0, "night range {last_range}");
+    }
+
+    /// `seconds` of noise whose level alternates every second between
+    /// `amp` and 8 dB below it, like the phrases of a song or a scene.
+    fn programme(amp: f32, seconds: usize, noise: &mut Noise) -> Vec<f32> {
+        let mut out = Vec::with_capacity(seconds * 96_000);
+        for s in 0..seconds {
+            let a = if s % 2 == 0 { amp } else { amp * db_to_lin(-8.0) };
+            for _ in 0..48_000 {
+                let v = a * noise.next();
+                out.extend_from_slice(&[v, v]);
+            }
+        }
+        out
+    }
+
+    /// Mean momentary loudness of the louder and of the quieter seconds.
+    fn phrase_levels(audio: &[f32]) -> (f64, f64) {
+        let (mut loud, mut soft) = (Vec::new(), Vec::new());
+        for (i, second) in audio.chunks(96_000).enumerate() {
+            let l = analyze(second, 2, SR).integrated_lufs;
+            if i % 2 == 0 {
+                loud.push(l)
+            } else {
+                soft.push(l)
+            }
+        }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        (mean(&loud), mean(&soft))
+    }
+
+    #[test]
+    fn leveling_evens_out_programmes_but_not_phrases() {
+        // A quiet video, then an advert 12 dB louder.
+        let mut noise = Noise(11);
+        let mut input = programme(0.05, 40, &mut noise);
+        input.extend(programme(0.2, 40, &mut noise));
+        let mut out = input.clone();
+        let mut p = Processor::new(SR, 2);
+        p.set_params(&Params::preset(Preset::Leveling));
+        for chunk in out.chunks_mut(2 * 480) {
+            p.process(chunk);
+        }
+        // Compare the second halves of both, once the gain has settled.
+        let second_half = |a: &[f32], start: usize| a[start * 96_000..(start + 20) * 96_000].to_vec();
+        let video = analyze(&second_half(&out, 20), 2, SR).integrated_lufs;
+        let advert = analyze(&second_half(&out, 60), 2, SR).integrated_lufs;
+        let before = analyze(&second_half(&input, 60), 2, SR).integrated_lufs
+            - analyze(&second_half(&input, 20), 2, SR).integrated_lufs;
+        assert!((before - 12.0).abs() < 0.5);
+        assert!(
+            (advert - video).abs() < 3.0,
+            "video {video:.1}, advert {advert:.1} LUFS"
+        );
+        // Within each, the 8 dB between loud and soft phrases mostly stays.
+        let (loud, soft) = phrase_levels(&second_half(&out, 60));
+        assert!(loud - soft > 6.0, "phrases {loud:.1} / {soft:.1} LUFS");
     }
 
     #[test]

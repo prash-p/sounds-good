@@ -37,6 +37,22 @@ pub struct Params {
     /// Below this loudness the leveler freezes instead of boosting, so
     /// silence and background hiss are not turned up.
     pub gate_lufs: f32,
+    /// Let detected speech steer the leveler. Dialogue is brought to the
+    /// target. Between lines the gain never rises above what the dialogue
+    /// had, so quiet music, ambience and room tone are not pumped up; loud
+    /// music and effects are levelled towards `effects_headroom_db` above
+    /// the target. Without speech for a while, the leveler works as without
+    /// this.
+    pub speech_leveling: bool,
+    /// How far above the target loud music and effects between lines of
+    /// dialogue are levelled to, dB. Only with `speech_leveling`.
+    pub effects_headroom_db: f32,
+
+    /// Dialogue enhancement: while someone speaks, the speech range
+    /// (around 1 to 4 kHz) of the centre of the stereo image, or of the
+    /// centre channel, is raised by this much, and the sides are lowered by
+    /// half of it. 0 switches it off. Adds no delay.
+    pub dialogue_boost_db: f32,
 
     /// Compressor threshold in dB above `target_lufs`.
     pub comp_threshold_db: f32,
@@ -63,6 +79,10 @@ pub struct Params {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum Preset {
+    /// Evens out loudness between programmes, videos, adverts and apps
+    /// over seconds, without squeezing what happens within a scene or a
+    /// song. For music and everyday listening.
+    Leveling,
     /// Takes the edge off; dynamics stay clearly audible.
     Gentle,
     /// Balanced default for films and series.
@@ -73,11 +93,12 @@ pub enum Preset {
 
 impl Preset {
     /// All presets, mildest first.
-    pub const ALL: [Preset; 3] = [Preset::Gentle, Preset::Movie, Preset::Night];
+    pub const ALL: [Preset; 4] = [Preset::Leveling, Preset::Gentle, Preset::Movie, Preset::Night];
 
     /// Human readable name.
     pub fn name(self) -> &'static str {
         match self {
+            Preset::Leveling => "Leveling",
             Preset::Gentle => "Gentle",
             Preset::Movie => "Movie",
             Preset::Night => "Night",
@@ -87,6 +108,7 @@ impl Preset {
     /// One-line description for user interfaces.
     pub fn description(self) -> &'static str {
         match self {
+            Preset::Leveling => "Evens out videos, adverts and apps; leaves scenes and songs alone",
             Preset::Gentle => "Takes the edge off loud scenes, keeps most of the dynamics",
             Preset::Movie => "Clear dialogue, tamed action. A good default",
             Preset::Night => "Nearly constant volume, for late nights and small speakers",
@@ -120,6 +142,9 @@ impl Params {
             leveler_release_s: 1.5,
             leveler_hold_s: 0.4,
             gate_lufs: -55.0,
+            speech_leveling: true,
+            effects_headroom_db: 0.0,
+            dialogue_boost_db: 4.0,
             comp_threshold_db: 6.0,
             comp_ratio: 3.0,
             comp_knee_db: 6.0,
@@ -131,12 +156,28 @@ impl Params {
         };
         match preset {
             Preset::Movie => base,
+            // Slow enough to leave the dynamics of a scene or a song alone,
+            // with no compressor: only the overall level is corrected.
+            Preset::Leveling => Self {
+                leveler_amount: 1.0,
+                max_boost_db: 12.0,
+                max_cut_db: 20.0,
+                leveler_attack_s: 3.0,
+                leveler_release_s: 8.0,
+                leveler_hold_s: 3.0,
+                effects_headroom_db: 6.0,
+                dialogue_boost_db: 0.0,
+                comp_ratio: 1.0,
+                ..base
+            },
             Preset::Gentle => Self {
                 leveler_amount: 0.5,
                 max_boost_db: 12.0,
                 leveler_attack_s: 0.4,
                 leveler_release_s: 2.5,
                 leveler_hold_s: 0.6,
+                effects_headroom_db: 4.0,
+                dialogue_boost_db: 2.5,
                 comp_threshold_db: 8.0,
                 comp_ratio: 2.0,
                 comp_release_ms: 300.0,
@@ -148,6 +189,8 @@ impl Params {
                 leveler_attack_s: 0.12,
                 leveler_release_s: 1.0,
                 leveler_hold_s: 0.3,
+                effects_headroom_db: 0.0,
+                dialogue_boost_db: 6.0,
                 comp_threshold_db: 4.0,
                 comp_ratio: 5.0,
                 comp_attack_ms: 4.0,
@@ -201,6 +244,9 @@ impl Params {
             leveler_release_s: fix(self.leveler_release_s, 0.1, 20.0, d.leveler_release_s),
             leveler_hold_s: fix(self.leveler_hold_s, 0.0, 5.0, d.leveler_hold_s),
             gate_lufs: fix(self.gate_lufs, -90.0, -30.0, d.gate_lufs),
+            speech_leveling: self.speech_leveling,
+            effects_headroom_db: fix(self.effects_headroom_db, 0.0, 24.0, d.effects_headroom_db),
+            dialogue_boost_db: fix(self.dialogue_boost_db, 0.0, 12.0, d.dialogue_boost_db),
             comp_threshold_db: fix(self.comp_threshold_db, -12.0, 24.0, d.comp_threshold_db),
             comp_ratio: fix(self.comp_ratio, 1.0, 20.0, d.comp_ratio),
             comp_knee_db: fix(self.comp_knee_db, 0.0, 24.0, d.comp_knee_db),
@@ -249,9 +295,13 @@ mod tests {
             lookahead_ms: 1e9,
             leveler_amount: -3.0,
             ceiling_db: f32::INFINITY,
+            dialogue_boost_db: 40.0,
+            effects_headroom_db: f32::NAN,
             ..Params::default()
         }
         .sanitized();
+        assert_eq!(p.dialogue_boost_db, 12.0);
+        assert_eq!(p.effects_headroom_db, Params::default().effects_headroom_db);
         assert_eq!(p.target_lufs, Params::default().target_lufs);
         assert_eq!(p.comp_ratio, 1.0);
         assert_eq!(p.lookahead_ms, MAX_LOOKAHEAD_MS);

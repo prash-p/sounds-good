@@ -1,13 +1,17 @@
 //! Real-time dynamics processing for *Sounds Good*.
 //!
 //! The crate turns programme material with a wide dynamic range (films, TV)
-//! into something you can listen to at one volume setting. It is a chain of
-//! three gain stages, each working at a different time scale:
+//! into something you can listen to at one volume setting, with dialogue
+//! you can follow. A [`SpeechDetector`] listens for speech throughout; the
+//! audio passes through a [`DialogueEnhancer`] and then three gain stages,
+//! each working at a different time scale:
 //!
 //! 1. [`Leveler`] – a slow, loudness-driven gain rider. It measures perceived
 //!    loudness (ITU-R BS.1770 K-weighting) and moves the level towards a
 //!    target over hundreds of milliseconds to seconds. This is what lifts
-//!    quiet dialogue and pulls down loud scenes.
+//!    quiet dialogue and pulls down loud scenes. Steered by the speech
+//!    detector, it holds dialogue at the target and leaves music and effects
+//!    between the lines where the mix put them relative to it.
 //! 2. [`Compressor`] – a fast compressor that catches what the leveler is too
 //!    slow for: the first moments of a sudden loud passage.
 //! 3. [`Limiter`] – a look-ahead brick-wall limiter that guarantees the output
@@ -31,18 +35,22 @@
 
 mod biquad;
 mod compressor;
+mod dialogue;
 mod leveler;
 mod limiter;
 pub mod loudness;
 mod params;
 mod processor;
 pub mod resampler;
+mod speech;
 
 pub use compressor::Compressor;
+pub use dialogue::DialogueEnhancer;
 pub use leveler::Leveler;
 pub use limiter::Limiter;
 pub use params::{Params, Preset};
 pub use processor::{Meters, Processor};
+pub use speech::SpeechDetector;
 
 /// Longest look-ahead the limiter supports, in milliseconds.
 pub const MAX_LOOKAHEAD_MS: f32 = 10.0;

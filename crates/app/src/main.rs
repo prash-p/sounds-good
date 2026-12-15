@@ -57,7 +57,7 @@ enum Command {
         input: PathBuf,
         /// File to write
         output: PathBuf,
-        /// Preset to use: gentle, movie or night [default: saved settings]
+        /// Preset to use: leveling, gentle, movie or night [default: saved settings]
         #[arg(long)]
         preset: Option<String>,
     },
@@ -74,7 +74,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct RunArgs {
-    /// Preset to use: gentle, movie or night [default: saved settings]
+    /// Preset to use: leveling, gentle, movie or night [default: saved settings]
     #[arg(long)]
     preset: Option<String>,
     /// Routing method: auto, pipewire, tap or devices [default: saved settings]
@@ -104,7 +104,10 @@ struct RunArgs {
 }
 
 fn parse_preset(name: &str) -> anyhow::Result<Preset> {
-    Preset::from_name(name).with_context(|| format!("unknown preset \"{name}\" (gentle, movie, night)"))
+    Preset::from_name(name).with_context(|| {
+        let names: Vec<String> = Preset::ALL.iter().map(|p| p.name().to_lowercase()).collect();
+        format!("unknown preset \"{name}\" ({})", names.join(", "))
+    })
 }
 
 fn parse_route(name: &str) -> anyhow::Result<Route> {
@@ -194,6 +197,7 @@ fn process_file(input: PathBuf, output: PathBuf, preset: Option<String>) -> anyh
         sounds_good_dsp::lin_to_db(outcome.before.sample_peak),
         sounds_good_dsp::lin_to_db(outcome.after.sample_peak)
     );
+    println!("speech heard in   {:>9.0} %", outcome.speech_share * 100.0);
     println!(
         "{:.1} s of audio processed {:.0}x faster than real time",
         outcome.seconds, outcome.speed
@@ -295,11 +299,13 @@ fn run_headless(args: RunArgs) -> anyhow::Result<()> {
             }
             let m = shared.meters();
             eprint!(
-                "{}in {:>6.1} LUFS  out {:>6.1} LUFS  leveler {:>+5.1} dB  comp {:>5.1} dB  limiter {:>5.1} dB  \
-                 delay {}  dropouts {}{}",
+                "{}in {:>6.1} LUFS  out {:>6.1} LUFS  speech {}  dialogue {:>+4.1} dB  leveler {:>+5.1} dB  \
+                 comp {:>5.1} dB  limiter {:>5.1} dB  delay {}  dropouts {}{}",
                 if live { "\r" } else { "" },
                 m.input_lufs.max(-99.9),
                 m.output_lufs.max(-99.9),
+                if m.speech { "yes" } else { " no" },
+                m.dialogue_boost_db,
                 m.leveler_gain_db,
                 m.compressor_gain_db,
                 m.limiter_gain_db,

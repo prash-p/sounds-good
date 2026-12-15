@@ -29,7 +29,7 @@ impl AtomicF32 {
     }
 }
 
-const PARAM_FIELDS: usize = 16;
+const PARAM_FIELDS: usize = 19;
 
 fn params_to_array(p: &Params) -> [f32; PARAM_FIELDS] {
     [
@@ -41,6 +41,9 @@ fn params_to_array(p: &Params) -> [f32; PARAM_FIELDS] {
         p.leveler_release_s,
         p.leveler_hold_s,
         p.gate_lufs,
+        if p.speech_leveling { 1.0 } else { 0.0 },
+        p.effects_headroom_db,
+        p.dialogue_boost_db,
         p.comp_threshold_db,
         p.comp_ratio,
         p.comp_knee_db,
@@ -63,14 +66,17 @@ fn params_from_array(a: &[f32; PARAM_FIELDS], enabled: bool) -> Params {
         leveler_release_s: a[5],
         leveler_hold_s: a[6],
         gate_lufs: a[7],
-        comp_threshold_db: a[8],
-        comp_ratio: a[9],
-        comp_knee_db: a[10],
-        comp_attack_ms: a[11],
-        comp_release_ms: a[12],
-        ceiling_db: a[13],
-        lookahead_ms: a[14],
-        limiter_release_ms: a[15],
+        speech_leveling: a[8] != 0.0,
+        effects_headroom_db: a[9],
+        dialogue_boost_db: a[10],
+        comp_threshold_db: a[11],
+        comp_ratio: a[12],
+        comp_knee_db: a[13],
+        comp_attack_ms: a[14],
+        comp_release_ms: a[15],
+        ceiling_db: a[16],
+        lookahead_ms: a[17],
+        limiter_release_ms: a[18],
     }
 }
 
@@ -152,7 +158,7 @@ pub struct Shared {
     source_gain: AtomicF32,
     source_muted: AtomicBool,
 
-    meters: [AtomicF32; 7],
+    meters: [AtomicF32; 9],
     /// Sample rate of the running stream, 0 when stopped.
     pub sample_rate: AtomicU32,
     /// Channel count of the running stream.
@@ -252,6 +258,8 @@ impl Shared {
             leveler_gain_db: self.meters[4].get(),
             compressor_gain_db: self.meters[5].get(),
             limiter_gain_db: self.meters[6].get(),
+            speech: self.meters[7].get() != 0.0,
+            dialogue_boost_db: self.meters[8].get(),
         }
     }
 
@@ -264,6 +272,8 @@ impl Shared {
             m.leveler_gain_db,
             m.compressor_gain_db,
             m.limiter_gain_db,
+            if m.speech { 1.0 } else { 0.0 },
+            m.dialogue_boost_db,
         ];
         for (slot, v) in self.meters.iter().zip(values) {
             slot.set(v);
@@ -396,9 +406,17 @@ mod tests {
         for (i, v) in a.iter_mut().enumerate() {
             *v = i as f32 + 0.5;
         }
+        // The one switch among them travels as 0 or 1.
+        a[8] = 1.0;
         let p = params_from_array(&a, false);
         assert_eq!(params_to_array(&p), a);
         assert!(!p.enabled);
+        assert!(p.speech_leveling);
+        let off = Params {
+            speech_leveling: false,
+            ..p
+        };
+        assert!(!params_from_array(&params_to_array(&off), false).speech_leveling);
     }
 
     #[test]
