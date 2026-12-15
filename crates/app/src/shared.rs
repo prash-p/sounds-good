@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
+pub use sounds_good_dsp::SmoothGain;
 use sounds_good_dsp::{db_to_lin, Meters, Params, Processor};
 
 /// An `f32` that can be shared between threads.
@@ -26,57 +27,6 @@ impl AtomicF32 {
     #[inline]
     pub fn set(&self, v: f32) {
         self.0.store(v.to_bits(), Relaxed);
-    }
-}
-
-const PARAM_FIELDS: usize = 19;
-
-fn params_to_array(p: &Params) -> [f32; PARAM_FIELDS] {
-    [
-        p.target_lufs,
-        p.leveler_amount,
-        p.max_boost_db,
-        p.max_cut_db,
-        p.leveler_attack_s,
-        p.leveler_release_s,
-        p.leveler_hold_s,
-        p.gate_lufs,
-        if p.speech_leveling { 1.0 } else { 0.0 },
-        p.effects_headroom_db,
-        p.dialogue_boost_db,
-        p.comp_threshold_db,
-        p.comp_ratio,
-        p.comp_knee_db,
-        p.comp_attack_ms,
-        p.comp_release_ms,
-        p.ceiling_db,
-        p.lookahead_ms,
-        p.limiter_release_ms,
-    ]
-}
-
-fn params_from_array(a: &[f32; PARAM_FIELDS], enabled: bool) -> Params {
-    Params {
-        enabled,
-        target_lufs: a[0],
-        leveler_amount: a[1],
-        max_boost_db: a[2],
-        max_cut_db: a[3],
-        leveler_attack_s: a[4],
-        leveler_release_s: a[5],
-        leveler_hold_s: a[6],
-        gate_lufs: a[7],
-        speech_leveling: a[8] != 0.0,
-        effects_headroom_db: a[9],
-        dialogue_boost_db: a[10],
-        comp_threshold_db: a[11],
-        comp_ratio: a[12],
-        comp_knee_db: a[13],
-        comp_attack_ms: a[14],
-        comp_release_ms: a[15],
-        ceiling_db: a[16],
-        lookahead_ms: a[17],
-        limiter_release_ms: a[18],
     }
 }
 
@@ -148,7 +98,7 @@ pub enum Status {
 /// Everything the UI and the audio threads exchange.
 #[derive(Debug)]
 pub struct Shared {
-    params: [AtomicF32; PARAM_FIELDS],
+    params: [AtomicF32; Params::FIELDS],
     enabled: AtomicBool,
     /// Bumped on every settings change so audio threads notice cheaply.
     generation: AtomicU32,
@@ -232,7 +182,7 @@ impl Shared {
 
     /// Hands new settings to the audio thread.
     pub fn set_params(&self, p: &Params) {
-        for (slot, v) in self.params.iter().zip(params_to_array(p)) {
+        for (slot, v) in self.params.iter().zip(p.to_array()) {
             slot.set(v);
         }
         self.enabled.store(p.enabled, Relaxed);
@@ -240,8 +190,8 @@ impl Shared {
     }
 
     pub fn params(&self) -> Params {
-        let a: [f32; PARAM_FIELDS] = std::array::from_fn(|i| self.params[i].get());
-        params_from_array(&a, self.enabled.load(Relaxed))
+        let a: [f32; Params::FIELDS] = std::array::from_fn(|i| self.params[i].get());
+        Params::from_array(&a, self.enabled.load(Relaxed))
     }
 
     pub fn set_volume_db(&self, db: f32) {
@@ -382,43 +332,6 @@ impl AudioLink {
     }
 }
 
-/// A gain that moves to its target over a few milliseconds instead of
-/// jumping, so volume changes do not click.
-#[derive(Clone, Copy, Debug)]
-pub struct SmoothGain {
-    current: f32,
-    coef: f32,
-}
-
-impl SmoothGain {
-    pub fn new(sample_rate: f32) -> Self {
-        Self {
-            current: 1.0,
-            coef: 1.0 - (-1.0 / (0.01 * sample_rate)).exp(),
-        }
-    }
-
-    /// Multiplies an interleaved block by the gain while gliding to `target`.
-    #[inline]
-    pub fn apply(&mut self, buf: &mut [f32], channels: usize, target: f32) {
-        if (self.current - target).abs() < 1e-5 {
-            self.current = target;
-            if target != 1.0 {
-                for s in buf {
-                    *s *= target;
-                }
-            }
-            return;
-        }
-        for frame in buf.chunks_exact_mut(channels) {
-            self.current += (target - self.current) * self.coef;
-            for s in frame {
-                *s *= self.current;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,27 +348,6 @@ mod tests {
             assert_eq!(shared.params(), p);
             assert_eq!(shared.volume_db(), -3.0);
         }
-    }
-
-    #[test]
-    fn every_param_field_is_carried() {
-        // Give each field a distinct value; a field missing from the array
-        // conversion would come back as the default.
-        let mut a = [0.0f32; PARAM_FIELDS];
-        for (i, v) in a.iter_mut().enumerate() {
-            *v = i as f32 + 0.5;
-        }
-        // The one switch among them travels as 0 or 1.
-        a[8] = 1.0;
-        let p = params_from_array(&a, false);
-        assert_eq!(params_to_array(&p), a);
-        assert!(!p.enabled);
-        assert!(p.speech_leveling);
-        let off = Params {
-            speech_leveling: false,
-            ..p
-        };
-        assert!(!params_from_array(&params_to_array(&off), false).speech_leveling);
     }
 
     #[test]
@@ -521,21 +413,5 @@ mod tests {
         assert_eq!(shared.volume_db(), 0.0);
         shared.set_volume_db(3.0);
         assert_eq!(shared.volume_db(), 0.0);
-    }
-
-    #[test]
-    fn smooth_gain_glides_and_settles() {
-        let mut g = SmoothGain::new(48_000.0);
-        let mut buf = vec![1.0f32; 2 * 4800];
-        g.apply(&mut buf, 2, 0.25);
-        assert!(buf[0] > 0.9, "jumped: {}", buf[0]);
-        for w in buf.chunks_exact(2).collect::<Vec<_>>().windows(2) {
-            assert!((w[0][0] - w[1][0]).abs() < 0.01);
-        }
-        assert!((buf[buf.len() - 1] - 0.25).abs() < 0.01);
-        let mut buf = vec![1.0f32; 2 * 4800];
-        g.apply(&mut buf, 2, 0.25);
-        g.apply(&mut buf, 2, 0.25);
-        assert!((buf[buf.len() - 1] - 0.0625).abs() < 1e-3);
     }
 }

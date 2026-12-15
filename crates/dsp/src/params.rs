@@ -223,6 +223,62 @@ impl Params {
         };
     }
 
+    /// Number of numbers [`Params::to_array`] turns the settings into.
+    pub const FIELDS: usize = 19;
+
+    /// The settings as plain numbers, `enabled` left out: for passing them
+    /// between threads or processes through atomics. Switches become 0 or 1.
+    /// [`Params::from_array`] reverses it.
+    pub fn to_array(&self) -> [f32; Self::FIELDS] {
+        [
+            self.target_lufs,
+            self.leveler_amount,
+            self.max_boost_db,
+            self.max_cut_db,
+            self.leveler_attack_s,
+            self.leveler_release_s,
+            self.leveler_hold_s,
+            self.gate_lufs,
+            if self.speech_leveling { 1.0 } else { 0.0 },
+            self.effects_headroom_db,
+            self.dialogue_boost_db,
+            self.comp_threshold_db,
+            self.comp_ratio,
+            self.comp_knee_db,
+            self.comp_attack_ms,
+            self.comp_release_ms,
+            self.ceiling_db,
+            self.lookahead_ms,
+            self.limiter_release_ms,
+        ]
+    }
+
+    /// The settings [`Params::to_array`] made `a` from.
+    pub fn from_array(a: &[f32; Self::FIELDS], enabled: bool) -> Self {
+        Self {
+            enabled,
+            target_lufs: a[0],
+            leveler_amount: a[1],
+            max_boost_db: a[2],
+            max_cut_db: a[3],
+            leveler_attack_s: a[4],
+            leveler_release_s: a[5],
+            leveler_hold_s: a[6],
+            gate_lufs: a[7],
+            speech_leveling: a[8] != 0.0,
+            effects_headroom_db: a[9],
+            dialogue_boost_db: a[10],
+            comp_threshold_db: a[11],
+            comp_ratio: a[12],
+            comp_knee_db: a[13],
+            comp_attack_ms: a[14],
+            comp_release_ms: a[15],
+            ceiling_db: a[16],
+            lookahead_ms: a[17],
+            limiter_release_ms: a[18],
+        }
+    }
+
     /// Returns a copy with every field forced into its valid range and
     /// non-finite values replaced by the defaults.
     pub fn sanitized(&self) -> Self {
@@ -285,6 +341,31 @@ mod tests {
         assert_eq!(p.matching_preset(), Some(Preset::Gentle));
         assert_eq!(p.target_lufs, -16.0);
         assert!(!p.enabled);
+    }
+
+    #[test]
+    fn every_field_is_carried_by_the_array() {
+        // Give each field a distinct value; a field missing from the array
+        // conversion would come back as the default.
+        let mut a = [0.0f32; Params::FIELDS];
+        for (i, v) in a.iter_mut().enumerate() {
+            *v = i as f32 + 0.5;
+        }
+        // The one switch among them travels as 0 or 1.
+        a[8] = 1.0;
+        let p = Params::from_array(&a, false);
+        assert_eq!(p.to_array(), a);
+        assert!(!p.enabled);
+        assert!(p.speech_leveling);
+        let off = Params {
+            speech_leveling: false,
+            ..p
+        };
+        assert!(!Params::from_array(&off.to_array(), false).speech_leveling);
+        for preset in Preset::ALL {
+            let p = Params::preset(preset);
+            assert_eq!(Params::from_array(&p.to_array(), true), p);
+        }
     }
 
     #[test]
