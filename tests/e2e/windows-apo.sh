@@ -14,7 +14,9 @@
 # * removing it must leave the device's effects as they were before.
 #
 # How the system volume and the processing combine is measured and
-# reported, not checked: it depends on the device.
+# reported, not checked: it depends on the device. What the component logs
+# meanwhile (Windows' debug log, which the debug-log example captures) and
+# which processes loaded it are shown, to tell why when it fails.
 #
 # Run from the repository root in Git Bash, after building the program,
 # its examples and the component:
@@ -26,6 +28,7 @@ set -uo pipefail
 BIN=target/release/sounds-good.exe
 REC=target/release/examples/record.exe
 PLAY=target/release/examples/play.exe
+DEBUG_LOG=target/release/examples/debug-log.exe
 PYTHON=python3; "$PYTHON" -c "" 2>/dev/null || PYTHON=python
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -72,7 +75,8 @@ PY
 # play_through [RUN-ARGS...]: the level of a -40 dBFS tone (RMS -43 dBFS)
 # played on the cable and recorded at its other end, with Sounds Good running
 # `run --route apo RUN-ARGS` meanwhile, or not running at all without
-# arguments. What `apo status` says halfway is kept in $WORK/status.txt.
+# arguments. What `apo status` says halfway is kept in $WORK/status.txt,
+# and which processes have the component loaded then in $WORK/loaded.txt.
 play_through() {
     local app=""
     rm -f "$WORK/tone.wav" "$WORK/run.log"
@@ -88,6 +92,7 @@ play_through() {
     local player=$!
     sleep 5
     "$BIN" apo status > "$WORK/status.txt" 2>&1
+    MSYS2_ARG_CONV_EXCL='*' tasklist /m sounds_good_apo.dll /fo csv /nh 2>&1 | tr -d '\r' > "$WORK/loaded.txt"
     wait $player || { echo "the player failed:" >&2; cat "$WORK/play.log" >&2; }
     wait $recorder || { echo "the recorder failed:" >&2; cat "$WORK/record.log" >&2; }
     if [ -n "$app" ]; then
@@ -115,6 +120,9 @@ echo "== setting up without naming a device leaves the cable alone"
 grep -q "No output device to set up" "$WORK/install.log" || fail "it set up a virtual cable unasked"
 
 echo "== setting up on the cable"
+# What the component logs from here on.
+"$DEBUG_LOG" 600 "Sounds Good APO" > "$WORK/apo.log" 2>&1 &
+LOGGER=$!
 "$BIN" apo install --device "$PLAYBACK_ID" | tee "$WORK/install.log" || fail "setting up on the cable failed"
 "$BIN" apo status | tee "$WORK/status.txt"
 grep -q "setup      set up" "$WORK/status.txt" || fail "it is not set up on the cable"
@@ -145,6 +153,9 @@ if above "$DIRECT" -60; then
     grep -q "playing, processed" "$WORK/status.txt" || fail "apo status did not say it processes"
     grep -q "1.5 ms delay" "$WORK/status.txt" || fail "apo status did not give the 1.5 ms delay"
     grep "^in " "$WORK/run.log" | tail -n 1 | grep -q "in  *-99.9" && fail "the window got no meters from the APO"
+    echo "processes with the component loaded while it played:"
+    sed 's/^/    /' "$WORK/loaded.txt"
+    grep -qi "audiodg" "$WORK/loaded.txt" || fail "the audio engine did not load the component"
 
     echo "== the system volume, 12 dB down (for information)"
     powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/windows-volume.ps1 -Db -12
@@ -159,6 +170,13 @@ if above "$DIRECT" -60; then
         echo "::warning::the system volume and the processing combine in an unexpected way"
     fi
 fi
+
+kill "$LOGGER" 2>/dev/null || MSYS2_ARG_CONV_EXCL='*' taskkill /f /im debug-log.exe > /dev/null 2>&1
+wait "$LOGGER" 2>/dev/null
+echo "== what the component logged"
+if [ -s "$WORK/apo.log" ]; then sed 's/^/    /' "$WORK/apo.log"; else echo "    (nothing)"; fi
+echo "the cable's effects now:"
+effects | sed 's/^/    /'
 
 echo "== removing"
 "$BIN" apo uninstall || fail "removing failed"

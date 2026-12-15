@@ -128,6 +128,8 @@ struct Stream {
     flags: u32,
     hosted_latency_us: u32,
     latency_frames: usize,
+    /// Blocks processed, for the log when the stream ends.
+    blocks: u64,
 }
 
 impl Apo {
@@ -249,6 +251,20 @@ impl Apo {
             None => HostedState::None,
         };
         setup.discovery_only = info.discovery_only;
+        debug_log(&format!(
+            "initialized for {} ({size} bytes){}{}",
+            info.endpoint_id.as_deref().unwrap_or("no known device"),
+            if info.discovery_only {
+                ", only to be asked about"
+            } else {
+                ""
+            },
+            match (&setup.hosted, clsid) {
+                (HostedState::Loaded(_), Some(clsid)) => format!(", hosting {clsid:?}"),
+                (HostedState::Failed, Some(clsid)) => format!(", without {clsid:?}"),
+                _ => String::new(),
+            },
+        ));
         if !info.discovery_only {
             setup.mapping = self.map();
         }
@@ -268,8 +284,17 @@ impl Apo {
 
     /// Maps the shared file, which the window may not have created yet.
     fn map(&self) -> Option<Arc<Mapping>> {
-        let path = self.env.link_path()?;
-        Mapping::open(&path, false).ok().map(Arc::new)
+        let Some(path) = self.env.link_path() else {
+            debug_log("could not find the shared file's folder");
+            return None;
+        };
+        match Mapping::open(&path, false) {
+            Ok(mapping) => Some(Arc::new(mapping)),
+            Err(e) => {
+                debug_log(&format!("could not open {}: {e}", path.display()));
+                None
+            }
+        }
     }
 
     fn is_format_supported(
@@ -304,7 +329,13 @@ impl Apo {
         let (answer, hr) = match verdict(wanted, other) {
             Verdict::Accept => (requested, S_OK),
             Verdict::SuggestOpposite => (opposite, S_FALSE),
-            Verdict::Refuse => return APOERR_FORMAT_NOT_SUPPORTED,
+            Verdict::Refuse => {
+                debug_log(&format!(
+                    "refused the {} format {wanted:?} (the other side {other:?})",
+                    if output { "output" } else { "input" }
+                ));
+                return APOERR_FORMAT_NOT_SUPPORTED;
+            }
         };
         // SAFETY: a live media type; the clone is the reference handed out.
         unsafe {
@@ -360,6 +391,7 @@ impl Apo {
         // SAFETY: the descriptors' media types, borrowed.
         let formats = unsafe { (Format::read(media(i)), Format::read(media(o))) };
         let (Some(fin), Some(fout)) = formats else {
+            debug_log(&format!("could not start: formats not understood ({formats:?})"));
             return APOERR_INVALID_CONNECTION_FORMAT;
         };
         if setup.mapping.is_none() && !setup.discovery_only {
@@ -405,6 +437,7 @@ impl Apo {
                     scratch = Vec::new();
                 } else {
                     // Without it the output would be in the wrong format.
+                    debug_log(&format!("could not start: the device's effect refused to: {hr:?}"));
                     return hr;
                 }
             }
@@ -412,6 +445,7 @@ impl Apo {
             HostedState::None => {}
         }
         if hosted.is_none() && fin != fout {
+            debug_log(&format!("could not start: {fin:?} in, but {fout:?} out"));
             return APOERR_INVALID_CONNECTION_FORMAT;
         }
 
@@ -445,7 +479,21 @@ impl Apo {
             flags,
             hosted_latency_us,
             latency_frames,
+            blocks: 0,
         };
+        debug_log(&format!(
+            "started: {fin:?}, up to {max_frames} frames a block, {}, {}, flags {flags:#x}",
+            if stream.engine.is_some() {
+                "processed"
+            } else {
+                "passed through"
+            },
+            if stream.mapping.is_some() {
+                "shared file open"
+            } else {
+                "no shared file"
+            },
+        ));
         *self.stream.lock().unwrap_or_else(PoisonError::into_inner) = Some(stream);
         self.input_channels.store(fin.channels, Relaxed);
         setup.locked = true;
@@ -459,6 +507,10 @@ impl Apo {
         }
         let stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(stream) = stream {
+            debug_log(&format!(
+                "stopped after {} blocks, reported in slot {:?}",
+                stream.blocks, stream.slot
+            ));
             if let Some(hosted) = &stream.hosted {
                 let _ = hosted.unlock_for_process();
             }
@@ -600,6 +652,7 @@ impl Stream {
         // SAFETY: the engine's output connection.
         let out = unsafe { &mut *output };
         let frames = (input.u32ValidFrameCount as usize).min(self.max_frames);
+        self.blocks += 1;
         if input.pBuffer == 0 || out.pBuffer == 0 {
             out.u32ValidFrameCount = frames as u32;
             out.u32BufferFlags = BUFFER_SILENT;

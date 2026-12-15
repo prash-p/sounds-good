@@ -1,0 +1,6 @@
+# Windows: the C runtime is built into the program and into the audio engine
+# component, so that neither needs the Visual C++ runtime installed. Without
+# it, a machine that lacks that runtime could not start the program, and its
+# audio engine could not load the component.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

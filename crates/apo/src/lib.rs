@@ -51,10 +51,11 @@ mod exports {
         CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOINTERFACE, E_POINTER, E_UNEXPECTED, S_FALSE, S_OK,
     };
     use windows::Win32::System::Com::{IClassFactory, IClassFactory_Vtbl};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
 
     use sounds_good_link::APO_CLSID;
 
-    use crate::env::System;
+    use crate::env::{debug_log, System};
     use crate::object::Apo;
 
     /// The class factory: a single static object.
@@ -154,6 +155,7 @@ mod exports {
         }
         // SAFETY: checked for null.
         unsafe {
+            debug_log(&format!("process {} asked for {:?}", GetCurrentProcessId(), *clsid));
             if *clsid != GUID::from_u128(APO_CLSID) {
                 *out = std::ptr::null_mut();
                 return CLASS_E_CLASSNOTAVAILABLE;
