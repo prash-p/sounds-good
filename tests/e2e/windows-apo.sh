@@ -22,8 +22,6 @@
 #
 # Usage: tests/e2e/windows-apo.sh
 set -uo pipefail
-# Git Bash would turn "/s" and the like into paths.
-export MSYS2_ARG_CONV_EXCL='*'
 
 BIN=target/release/sounds-good.exe
 REC=target/release/examples/record.exe
@@ -50,6 +48,10 @@ echo "the cable's playback end: $PLAYBACK_ID"
 GUID=${PLAYBACK_ID##*.}
 KEY="HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\$GUID"
 SYSFX="{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5"
+
+reg() { # Git Bash would turn "/v" into a path
+    MSYS2_ARG_CONV_EXCL='*' command reg "$@"
+}
 
 effects() { # the values that say which effects the cable loads
     reg query "$KEY\\FxProperties" 2>/dev/null | tr -d '\r' | grep -v '^$' | grep -v '^HKEY' | sort
