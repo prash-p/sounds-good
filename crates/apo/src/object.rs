@@ -550,7 +550,7 @@ impl Apo {
             blocks: 0,
         };
         debug_log(&format!(
-            "started: {fin:?}, up to {max_frames} frames a block, {}, {}, flags {flags:#x}",
+            "started: {fin}, up to {max_frames} frames a block, {}, {}, flags {flags:#x}",
             if stream.engine.is_some() {
                 "processed"
             } else {
