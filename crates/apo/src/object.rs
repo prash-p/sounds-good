@@ -235,7 +235,6 @@ impl Apo {
             IAudioSystemEffects::IID | IAudioSystemEffects2::IID => EFFECTS,
             IAudioProcessingObjectNotifications::IID => NOTIFICATIONS,
             _ => {
-                debug_log(&format!("has no interface {iid:?}"));
                 // SAFETY: checked for null by the caller.
                 unsafe { *out = std::ptr::null_mut() };
                 return E_NOINTERFACE;

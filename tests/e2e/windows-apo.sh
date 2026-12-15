@@ -9,8 +9,10 @@
 #
 # * with the window's settings switched off, and with no window at all, the
 #   tone must come through as it was played;
-# * with the Night preset it must come through much louder;
-# * `apo status` must say it plays and processes, with its delay;
+# * with the Night preset it must come through much louder, from the audio
+#   engine's own process;
+# * `apo status` must say it plays and processes, with its delay, and the
+#   window must get its meters and the same delay;
 # * removing it must leave the device's effects as they were before.
 #
 # How the system volume and the processing combine is measured and
@@ -100,7 +102,8 @@ play_through() {
     if [ -n "$app" ]; then
         wait $app || echo "Sounds Good ended with an error" >&2
         grep -v "^in " "$WORK/run.log" | sed 's/^/    /' >&2
-        grep "^in " "$WORK/run.log" | tail -n 1 | sed 's/^/    /' >&2
+        # The status line, once a second: the last one heard while playing.
+        grep "^in " "$WORK/run.log" | grep -v "^in  *-99.9" | tail -n 1 | sed 's/^/    /' >&2
     fi
     if [ -f "$WORK/tone.wav" ]; then level "$WORK/tone.wav"; else echo "-120.0"; fi
 }
@@ -130,52 +133,6 @@ diagnose() {
         echo "   $log:"
         echo "$events" | sed 's/^/      /'
     done
-}
-
-restart_audio() { # as setting up does: the endpoint builder, and the audio service with it
-    powershell -NoProfile -Command "Restart-Service -Force AudioEndpointBuilder; Start-Service Audiosrv" > /dev/null 2>&1
-    sleep 2
-}
-
-fx() { # fx -Name NAME (-Text VALUE | -List VALUE | -Delete): changes one of the cable's effect values
-    powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/windows-fx.ps1 -Guid "$GUID" "$@"
-}
-
-loads() { # loads WHAT: plays the tone processed, and says whether the audio engine loaded the component
-    local level
-    level=$(play_through --preset night 2> /dev/null)
-    if grep -qi "audiodg" "$WORK/loaded.txt"; then
-        echo "    $1: LOADED (the tone arrives at $level dBFS)"
-    else
-        echo "    $1: not loaded (the tone arrives at $level dBFS)"
-    fi
-}
-
-# Other places the component could take on the cable, one after another,
-# each undone before the next, for when the place it was set up in did not
-# load it. What it logs meanwhile shows how far each got.
-experiments() {
-    local fx="{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}" modes="{d3993a3f-99c2-4402-b5ec-a92a0367664b}"
-    local ours="{545AEFC6-2740-41FE-986F-B67FDB4C5275}" default="{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"
-    echo "== experiments: what makes the audio engine load the component"
-    fx -Name "$fx,7" -Text "$ours" && fx -Name "$modes,7" -List "$default"
-    restart_audio
-    loads "also as the final effect (EFX)"
-    fx -Name "$fx,7" -Delete; fx -Name "$modes,7" -Delete
-    fx -Name "$fx,5" -Text "$ours" && fx -Name "$modes,5" -List "$default"
-    restart_audio
-    loads "also as the stream effect (SFX)"
-    fx -Name "$fx,5" -Delete; fx -Name "$modes,5" -Delete
-    # The older model, which Windows reads only without the newer values.
-    fx -Name "$fx,6" -Delete; fx -Name "$modes,6" -Delete
-    fx -Name "$fx,2" -Text "$ours"
-    restart_audio
-    loads "after the mix in the older model only (GFX)"
-    fx -Name "$fx,2" -Delete
-    fx -Name "$fx,6" -Text "$ours"; fx -Name "$modes,6" -List "$default"
-    restart_audio
-    echo "the cable's effects, as set up again:"
-    effects | sed 's/^/    /'
 }
 
 above() { "$PYTHON" -c "import sys; sys.exit(0 if float(sys.argv[1]) > float(sys.argv[2]) else 1)" "$1" "$2"; }
@@ -229,7 +186,9 @@ if above "$DIRECT" -60; then
         || fail "the processing did not lift the tone ($DIRECT -> $PROCESSED dBFS)"
     grep -q "playing, processed" "$WORK/status.txt" || fail "apo status did not say it processes"
     grep -q "1.5 ms delay" "$WORK/status.txt" || fail "apo status did not give the 1.5 ms delay"
-    grep "^in " "$WORK/run.log" | tail -n 1 | grep -q "in  *-99.9" && fail "the window got no meters from the APO"
+    grep "^in " "$WORK/run.log" | grep -qv "^in  *-99.9" || fail "the window got no meters from the APO"
+    grep "^in " "$WORK/run.log" | grep -v "^in  *-99.9" | grep -q "delay 1.5 ms" \
+        || fail "the window did not give the 1.5 ms delay"
     echo "processes with the component loaded while it played:"
     sed 's/^/    /' "$WORK/loaded.txt"
     grep -qi "audiodg" "$WORK/loaded.txt" || { fail "the audio engine did not load the component"; LOADED=0; }
@@ -248,10 +207,7 @@ if above "$DIRECT" -60; then
     fi
 fi
 
-if [ "${LOADED:-1}" = 0 ]; then
-    diagnose
-    experiments
-fi
+[ "${LOADED:-1}" = 0 ] && diagnose
 kill "$LOGGER" 2>/dev/null || MSYS2_ARG_CONV_EXCL='*' taskkill /f /im debug-log.exe > /dev/null 2>&1
 wait "$LOGGER" 2>/dev/null
 echo "== what the component logged"
