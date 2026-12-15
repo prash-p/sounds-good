@@ -76,7 +76,8 @@ PY
 # played on the cable and recorded at its other end, with Sounds Good running
 # `run --route apo RUN-ARGS` meanwhile, or not running at all without
 # arguments. What `apo status` says halfway is kept in $WORK/status.txt,
-# and which processes have the component loaded then in $WORK/loaded.txt.
+# which processes have the component loaded then in $WORK/loaded.txt, and
+# what the audio engine has loaded in $WORK/audiodg.txt.
 play_through() {
     local app=""
     rm -f "$WORK/tone.wav" "$WORK/run.log"
@@ -93,6 +94,7 @@ play_through() {
     sleep 5
     "$BIN" apo status > "$WORK/status.txt" 2>&1
     MSYS2_ARG_CONV_EXCL='*' tasklist /m sounds_good_apo.dll /fo csv /nh 2>&1 | tr -d '\r' > "$WORK/loaded.txt"
+    MSYS2_ARG_CONV_EXCL='*' tasklist /m /fi "imagename eq audiodg.exe" /fo list 2>&1 | tr -d '\r' > "$WORK/audiodg.txt"
     wait $player || { echo "the player failed:" >&2; cat "$WORK/play.log" >&2; }
     wait $recorder || { echo "the recorder failed:" >&2; cat "$WORK/record.log" >&2; }
     if [ -n "$app" ]; then
@@ -101,6 +103,85 @@ play_through() {
         grep "^in " "$WORK/run.log" | tail -n 1 | sed 's/^/    /' >&2
     fi
     if [ -f "$WORK/tone.wav" ]; then level "$WORK/tone.wav"; else echo "-120.0"; fi
+}
+
+services() { # the process ids of the audio services
+    for service in AudioEndpointBuilder Audiosrv; do
+        printf '%s %s; ' "$service" "$(sc queryex "$service" | tr -d '\r' | awk '/PID/ {print $3}')"
+    done
+    echo
+}
+
+# What Windows did with the component, for when it did not run.
+diagnose() {
+    echo "-- the audio engine's modules while the tone played"
+    grep -v "^$" "$WORK/audiodg.txt" | sed 's/^/    /'
+    echo "-- audio processing objects registered on this machine"
+    reg query "HKLM\\SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects" /s /v FriendlyName 2>&1 \
+        | tr -d '\r' | grep -v "^$" | sed 's/^/    /'
+    echo "-- Windows' audio settings"
+    reg query "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio" /s 2>&1 | tr -d '\r' | grep -v "^$" | sed 's/^/    /'
+    echo "-- the cable's properties"
+    reg query "$KEY\\Properties" 2>&1 | tr -d '\r' | grep -v "^$" | sed 's/^/    /'
+    echo "-- Windows' audio event logs"
+    wevtutil el 2>/dev/null | tr -d '\r' | grep -i audio | while read -r log; do
+        events=$(wevtutil qe "$log" //c:15 //rd:true //f:text 2>/dev/null | tr -d '\r' | grep -v "^$")
+        [ -n "$events" ] || continue
+        echo "   $log:"
+        echo "$events" | sed 's/^/      /'
+    done
+}
+
+restart_audio() { # as setting up does: the endpoint builder, and the audio service with it
+    powershell -NoProfile -Command "Restart-Service -Force AudioEndpointBuilder; Start-Service Audiosrv" > /dev/null 2>&1
+    sleep 2
+}
+
+fx() { # fx -Name NAME (-Text VALUE | -List VALUE | -Delete): changes one of the cable's effect values
+    powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/windows-fx.ps1 -Guid "$GUID" "$@"
+}
+
+loads() { # loads WHAT: plays the tone processed, and says whether the audio engine loaded the component
+    local level
+    level=$(play_through --preset night 2> /dev/null)
+    if grep -qi "audiodg" "$WORK/loaded.txt"; then
+        echo "    $1: LOADED (the tone arrives at $level dBFS)"
+    else
+        echo "    $1: not loaded (the tone arrives at $level dBFS)"
+    fi
+}
+
+# Other ways the component could be set up on the cable, one after another,
+# each undone before the next, for when the way it is set up did not load.
+experiments() {
+    local audio="HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio"
+    local fx="{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}" modes="{d3993a3f-99c2-4402-b5ec-a92a0367664b}"
+    local ours="{545AEFC6-2740-41FE-986F-B67FDB4C5275}" default="{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"
+    echo "== experiments: what makes the audio engine load the component"
+    if ! reg query "$audio" /v DisableProtectedAudioDG > /dev/null 2>&1; then
+        reg add "$audio" /v DisableProtectedAudioDG /t REG_DWORD /d 1 /f > /dev/null
+        restart_audio
+        loads "with DisableProtectedAudioDG=1"
+        reg delete "$audio" /v DisableProtectedAudioDG /f > /dev/null
+    fi
+    fx -Name "$fx,5" -Text "$ours" && fx -Name "$modes,5" -List "$default"
+    restart_audio
+    loads "also as the stream effect (SFX)"
+    fx -Name "$fx,5" -Delete; fx -Name "$modes,5" -Delete
+    fx -Name "$fx,15" -List "$ours"
+    restart_audio
+    loads "also in the Windows 11 list of final effects"
+    fx -Name "$fx,15" -Delete
+    # The older model, which Windows reads only without the newer values.
+    fx -Name "$fx,7" -Delete; fx -Name "$modes,7" -Delete
+    fx -Name "$fx,2" -Text "$ours"
+    restart_audio
+    loads "after the mix only, in the older model (GFX)"
+    fx -Name "$fx,2" -Delete
+    fx -Name "$fx,7" -Text "$ours"; fx -Name "$modes,7" -List "$default"
+    restart_audio
+    echo "the cable's effects, as set up again:"
+    effects | sed 's/^/    /'
 }
 
 above() { "$PYTHON" -c "import sys; sys.exit(0 if float(sys.argv[1]) > float(sys.argv[2]) else 1)" "$1" "$2"; }
@@ -123,9 +204,13 @@ echo "== setting up on the cable"
 # What the component logs from here on.
 "$DEBUG_LOG" 600 "Sounds Good APO" > "$WORK/apo.log" 2>&1 &
 LOGGER=$!
+sleep 1
+"$DEBUG_LOG" --say "Sounds Good APO: (the log is captured)"
+echo "audio services before: $(services)"
 "$BIN" apo install --device "$PLAYBACK_ID" | tee "$WORK/install.log" || fail "setting up on the cable failed"
 "$BIN" apo status | tee "$WORK/status.txt"
 grep -q "setup      set up" "$WORK/status.txt" || fail "it is not set up on the cable"
+echo "audio services after:  $(services)"
 effects
 # Setting up again changes nothing, and restarts nothing.
 "$BIN" apo install --device "$PLAYBACK_ID" | tee "$WORK/again.log" || fail "setting up again failed"
@@ -155,7 +240,7 @@ if above "$DIRECT" -60; then
     grep "^in " "$WORK/run.log" | tail -n 1 | grep -q "in  *-99.9" && fail "the window got no meters from the APO"
     echo "processes with the component loaded while it played:"
     sed 's/^/    /' "$WORK/loaded.txt"
-    grep -qi "audiodg" "$WORK/loaded.txt" || fail "the audio engine did not load the component"
+    grep -qi "audiodg" "$WORK/loaded.txt" || { fail "the audio engine did not load the component"; LOADED=0; }
 
     echo "== the system volume, 12 dB down (for information)"
     powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/windows-volume.ps1 -Db -12
@@ -171,10 +256,15 @@ if above "$DIRECT" -60; then
     fi
 fi
 
+if [ "${LOADED:-1}" = 0 ]; then
+    diagnose
+    experiments
+fi
 kill "$LOGGER" 2>/dev/null || MSYS2_ARG_CONV_EXCL='*' taskkill /f /im debug-log.exe > /dev/null 2>&1
 wait "$LOGGER" 2>/dev/null
 echo "== what the component logged"
-if [ -s "$WORK/apo.log" ]; then sed 's/^/    /' "$WORK/apo.log"; else echo "    (nothing)"; fi
+grep -v "(the log is captured)" "$WORK/apo.log" | sed 's/^/    /'
+grep -q "(the log is captured)" "$WORK/apo.log" || echo "    (the capture itself did not work)"
 echo "the cable's effects now:"
 effects | sed 's/^/    /'
 
