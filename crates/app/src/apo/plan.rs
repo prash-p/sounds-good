@@ -6,9 +6,11 @@
 //! them). This decides, from the values a device has, which value to change
 //! and how, so that:
 //!
-//! * Sounds Good's processing sees the whole mix, after the effects of the
-//!   programs and the modes, before the device's own final effect (which
-//!   may protect its speakers, so must stay last);
+//! * Sounds Good's processing sees the mix of what programs play, in the
+//!   place Windows has for an effect after the mix (the "mode effect": all
+//!   ordinary playback is in one mode), before the device's final effect
+//!   (which may protect its speakers, so must stay last, and which not every
+//!   device loads);
 //! * nothing the device had is lost: an effect whose place the APO takes is
 //!   loaded by the APO and run right after it ("hosted");
 //! * every change can be undone exactly.
@@ -156,11 +158,21 @@ pub mod fx {
         COMPOSITE_ENDPOINT,
     ];
 
-    /// `PKEY_EFX_ProcessingModes_Supported_For_Streaming`: the processing
-    /// modes the final effects process sound in, a list. Microsoft's
-    /// documentation has final effects without it registered only to be
-    /// asked about themselves ("discovery"), never to process.
-    pub const ENDPOINT_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
+    /// The values that hold a list (Windows 11 on). Where any is there,
+    /// Windows reads the lists.
+    pub const COMPOSITE: [&str; 5] = [
+        COMPOSITE_STREAM,
+        COMPOSITE_MODE,
+        COMPOSITE_ENDPOINT,
+        COMPOSITE_OFFLOAD_STREAM,
+        COMPOSITE_OFFLOAD_MODE,
+    ];
+
+    /// `PKEY_MFX_ProcessingModes_Supported_For_Streaming`: the processing
+    /// modes the mode effects process sound in, a list. Microsoft's
+    /// documentation has effects without it registered only to be asked
+    /// about themselves ("discovery"), never to process.
+    pub const MODE_STREAMING: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},6";
 
     /// `AUDIO_SIGNALPROCESSINGMODE_DEFAULT`, the mode ordinary playback
     /// is in.
@@ -236,10 +248,10 @@ impl Device {
     /// Where the APO is, if it is set up here.
     pub fn placement(&self) -> Option<Placement> {
         let ours = |name| self.get(Store::Fx, name).is_some_and(|v| v.names(APO_CLSID));
-        if ours(fx::COMPOSITE_ENDPOINT) {
-            Some(Placement::CompositeEndpoint)
-        } else if ours(fx::ENDPOINT) {
-            Some(Placement::Endpoint)
+        if ours(fx::COMPOSITE_MODE) {
+            Some(Placement::CompositeMode)
+        } else if ours(fx::MODE) {
+            Some(Placement::Mode)
         } else if ours(fx::POST_MIX) {
             Some(Placement::PostMix)
         } else {
@@ -251,10 +263,10 @@ impl Device {
 /// Where the APO goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// At the front of the device's list of final effects (Windows 11).
-    CompositeEndpoint,
-    /// In the device's final effect's place, which it then hosts.
-    Endpoint,
+    /// At the front of the device's list of mode effects (Windows 11).
+    CompositeMode,
+    /// In the place of the device's mode effect, which it then hosts.
+    Mode,
     /// In the place of the device's effect after the mix, in the effects
     /// model older than Windows 8.1, which it then hosts.
     PostMix,
@@ -264,8 +276,8 @@ impl Placement {
     /// The name stored in the registry, and shown.
     pub fn name(self) -> &'static str {
         match self {
-            Placement::CompositeEndpoint => "endpoint-list",
-            Placement::Endpoint => "endpoint",
+            Placement::CompositeMode => "mode-list",
+            Placement::Mode => "mode",
             Placement::PostMix => "post-mix",
         }
     }
@@ -330,23 +342,24 @@ pub fn plan(device: &Device, composite: bool) -> Plan {
         // enhancements on for the APO would bring them back: they are taken
         // out (to be put back on removal), and the APO runs alone.
         for name in fx::EFFECTS {
-            if name != fx::ENDPOINT {
+            if name != fx::MODE {
                 change(Store::Fx, name, None);
             }
         }
-        change(Store::Fx, fx::ENDPOINT, Some(ours));
-        (Placement::Endpoint, None)
-    } else if composite && device.has(fx::COMPOSITE_ENDPOINT) {
-        // A list: the APO goes first, the device's own after it.
+        change(Store::Fx, fx::MODE, Some(ours));
+        (Placement::Mode, None)
+    } else if composite && fx::COMPOSITE.iter().any(|n| device.has(n)) {
+        // Windows reads the lists: the APO goes first in that of the mode
+        // effects (made if the device has none), the device's own after it.
         let mut items = vec![sounds_good_link::format_guid(APO_CLSID)];
         items.extend(
             device
-                .get(Store::Fx, fx::COMPOSITE_ENDPOINT)
+                .get(Store::Fx, fx::COMPOSITE_MODE)
                 .and_then(RegValue::as_list)
                 .unwrap_or_default(),
         );
-        change(Store::Fx, fx::COMPOSITE_ENDPOINT, Some(RegValue::list(&items)));
-        (Placement::CompositeEndpoint, None)
+        change(Store::Fx, fx::COMPOSITE_MODE, Some(RegValue::list(&items)));
+        (Placement::CompositeMode, None)
     } else if !fx::NEW_MODEL.iter().any(|n| device.has(n)) && (device.has(fx::PRE_MIX) || device.has(fx::POST_MIX)) {
         // The older model. A value of the newer one would make Windows
         // ignore the device's pre-mix effect, so the APO takes the post-mix
@@ -355,19 +368,19 @@ pub fn plan(device: &Device, composite: bool) -> Plan {
         change(Store::Fx, fx::POST_MIX, Some(ours));
         (Placement::PostMix, hosted)
     } else {
-        let hosted = hosted_in(device, fx::ENDPOINT);
-        change(Store::Fx, fx::ENDPOINT, Some(ours));
-        (Placement::Endpoint, hosted)
+        let hosted = hosted_in(device, fx::MODE);
+        change(Store::Fx, fx::MODE, Some(ours));
+        (Placement::Mode, hosted)
     };
 
-    // As a final effect it must be registered to process, in the mode
-    // playback is in. A device whose final effects were only there to be
-    // asked about has them process too, then (hosted ones through the APO,
-    // which goes on without one that cannot).
-    if placement != Placement::PostMix && !device.has(fx::ENDPOINT_MODES) {
+    // A mode effect must be registered to process, in the mode ordinary
+    // playback is in. A device whose mode effects were only there to be
+    // asked about has them process too, then (a hosted one through the
+    // APO, which goes on without it if it cannot).
+    if placement != Placement::PostMix && !device.has(fx::MODE_STREAMING) {
         change(
             Store::Fx,
-            fx::ENDPOINT_MODES,
+            fx::MODE_STREAMING,
             Some(RegValue::list(&[fx::DEFAULT_MODE.to_string()])),
         );
     }
@@ -481,21 +494,22 @@ mod tests {
         assert_eq!(cleaned(None), None);
     }
 
+    fn default_mode() -> RegValue {
+        RegValue::list(&[fx::DEFAULT_MODE.to_string()])
+    }
+
     #[test]
-    fn a_device_without_effects_gets_it_as_final_effect() {
+    fn a_device_without_effects_gets_it_after_the_mix() {
         let d = Device::default();
         let plan = plan(&d, true);
-        assert_eq!(plan.placement, Placement::Endpoint);
+        assert_eq!(plan.placement, Placement::Mode);
         assert_eq!(plan.hosted, None);
         assert!(!plan.already);
         let after = apply(d.clone(), &plan);
-        assert_eq!(after.get(Store::Fx, fx::ENDPOINT), Some(&ours()));
-        assert_eq!(after.placement(), Some(Placement::Endpoint));
+        assert_eq!(after.get(Store::Fx, fx::MODE), Some(&ours()));
+        assert_eq!(after.placement(), Some(Placement::Mode));
         // Registered to process, in the default mode.
-        assert_eq!(
-            after.get(Store::Fx, fx::ENDPOINT_MODES).and_then(RegValue::as_list),
-            Some(vec![fx::DEFAULT_MODE.to_string()])
-        );
+        assert_eq!(after.get(Store::Fx, fx::MODE_STREAMING), Some(&default_mode()));
         assert_eq!(remove(after, &plan), d);
     }
 
@@ -505,57 +519,73 @@ mod tests {
             fx::DEFAULT_MODE.to_string(),
             "{9e90ea20-b493-4fd1-a1a8-7e1361a956cf}".into(),
         ]);
-        let d = device(&[(fx::ENDPOINT, guid(REALTEK_EFX)), (fx::ENDPOINT_MODES, modes.clone())]);
+        let d = device(&[(fx::MODE, guid(REALTEK_MFX)), (fx::MODE_STREAMING, modes.clone())]);
         let p = plan(&d, true);
         assert_eq!(p.changes.len(), 1);
-        assert_eq!(apply(d, &p).get(Store::Fx, fx::ENDPOINT_MODES), Some(&modes));
+        assert_eq!(apply(d, &p).get(Store::Fx, fx::MODE_STREAMING), Some(&modes));
 
-        // After the mix (the older model) there are no modes.
-        let d = device(&[(fx::POST_MIX, guid(REALTEK_EFX))]);
+        // After the mix in the older model there are no modes.
+        let d = device(&[(fx::POST_MIX, guid(REALTEK_MFX))]);
         let after = apply(d.clone(), &plan(&d, true));
-        assert_eq!(after.get(Store::Fx, fx::ENDPOINT_MODES), None);
+        assert_eq!(after.get(Store::Fx, fx::MODE_STREAMING), None);
     }
 
     #[test]
-    fn a_devices_final_effect_is_hosted() {
+    fn a_devices_mode_effect_is_hosted_and_its_final_effect_stays_last() {
         let d = device(&[
             (fx::STREAM, guid(REALTEK_MFX)),
             (fx::MODE, guid(REALTEK_MFX)),
-            (fx::ENDPOINT, guid(REALTEK_EFX)),
-            (fx::ENDPOINT_MODES, RegValue::list(&[fx::DEFAULT_MODE.to_string()])),
+            (fx::ENDPOINT, guid(SPEAKER_GUARD)),
+            (fx::MODE_STREAMING, default_mode()),
         ]);
         for composite in [false, true] {
             let plan = plan(&d, composite);
-            assert_eq!(plan.placement, Placement::Endpoint);
-            assert_eq!(plan.hosted, Some(REALTEK_EFX));
+            assert_eq!(plan.placement, Placement::Mode);
+            assert_eq!(plan.hosted, Some(REALTEK_MFX));
             assert_eq!(plan.changes.len(), 1);
             let after = apply(d.clone(), &plan);
             // Its other effects are untouched.
-            assert_eq!(after.get(Store::Fx, fx::MODE), Some(&guid(REALTEK_MFX)));
+            assert_eq!(after.get(Store::Fx, fx::STREAM), Some(&guid(REALTEK_MFX)));
+            assert_eq!(after.get(Store::Fx, fx::ENDPOINT), Some(&guid(SPEAKER_GUARD)));
             assert_eq!(remove(after, &plan), d);
         }
     }
 
     #[test]
     fn windows_11_lists_get_it_first() {
-        let list = RegValue::list(&[format_guid(SPEAKER_GUARD)]);
         let d = device(&[
-            (fx::COMPOSITE_ENDPOINT, list.clone()),
-            (fx::ENDPOINT, guid(REALTEK_EFX)),
+            (fx::COMPOSITE_MODE, RegValue::list(&[format_guid(REALTEK_MFX)])),
+            (fx::COMPOSITE_ENDPOINT, RegValue::list(&[format_guid(SPEAKER_GUARD)])),
+            (fx::MODE, guid(REALTEK_MFX)),
+            (fx::MODE_STREAMING, default_mode()),
         ]);
         let p = plan(&d, true);
-        assert_eq!(p.placement, Placement::CompositeEndpoint);
+        assert_eq!(p.placement, Placement::CompositeMode);
         assert_eq!(p.hosted, None);
         let after = apply(d.clone(), &p);
-        let items = after.get(Store::Fx, fx::COMPOSITE_ENDPOINT).unwrap().as_list().unwrap();
-        assert_eq!(items, vec![format_guid(APO_CLSID), format_guid(SPEAKER_GUARD)]);
-        assert_eq!(after.get(Store::Fx, fx::ENDPOINT), Some(&guid(REALTEK_EFX)));
+        let items = after.get(Store::Fx, fx::COMPOSITE_MODE).unwrap().as_list().unwrap();
+        assert_eq!(items, vec![format_guid(APO_CLSID), format_guid(REALTEK_MFX)]);
+        assert_eq!(after.get(Store::Fx, fx::MODE), Some(&guid(REALTEK_MFX)));
+        assert_eq!(after.placement(), Some(Placement::CompositeMode));
         assert_eq!(remove(after, &p), d);
 
         // Windows 10 does not read the lists: the single value it is.
         let p = plan(&d, false);
-        assert_eq!(p.placement, Placement::Endpoint);
-        assert_eq!(p.hosted, Some(REALTEK_EFX));
+        assert_eq!(p.placement, Placement::Mode);
+        assert_eq!(p.hosted, Some(REALTEK_MFX));
+
+        // Lists of other effects only: a list of mode effects is made, as
+        // Windows would not read the single value beside them.
+        let d = device(&[(fx::COMPOSITE_ENDPOINT, RegValue::list(&[format_guid(SPEAKER_GUARD)]))]);
+        let p = plan(&d, true);
+        assert_eq!(p.placement, Placement::CompositeMode);
+        let after = apply(d.clone(), &p);
+        assert_eq!(
+            after.get(Store::Fx, fx::COMPOSITE_MODE).and_then(RegValue::as_list),
+            Some(vec![format_guid(APO_CLSID)])
+        );
+        assert_eq!(after.get(Store::Fx, fx::MODE_STREAMING), Some(&default_mode()));
+        assert_eq!(remove(after, &p), d);
     }
 
     #[test]
@@ -567,7 +597,7 @@ mod tests {
         let after = apply(d.clone(), &p);
         assert_eq!(after.get(Store::Fx, fx::PRE_MIX), Some(&guid(REALTEK_MFX)));
         assert_eq!(
-            after.get(Store::Fx, fx::ENDPOINT),
+            after.get(Store::Fx, fx::MODE),
             None,
             "would switch the pre-mix effect off"
         );
@@ -585,31 +615,28 @@ mod tests {
         d.set(Store::Properties, DISABLE_SYSFX, Some(RegValue::dword(1)));
         assert!(d.enhancements_off());
         let p = plan(&d, true);
-        assert_eq!((p.placement, p.hosted), (Placement::Endpoint, None));
+        assert_eq!((p.placement, p.hosted), (Placement::Mode, None));
         let after = apply(d.clone(), &p);
         assert!(!after.enhancements_off());
-        assert_eq!(after.get(Store::Fx, fx::MODE), None);
-        assert_eq!(after.get(Store::Fx, fx::ENDPOINT), Some(&ours()));
+        assert_eq!(after.get(Store::Fx, fx::ENDPOINT), None);
+        assert_eq!(after.get(Store::Fx, fx::MODE), Some(&ours()));
         assert_eq!(remove(after, &p), d);
     }
 
     #[test]
     fn set_up_already() {
-        let d = device(&[
-            (fx::ENDPOINT, ours()),
-            (fx::ENDPOINT_MODES, RegValue::list(&[fx::DEFAULT_MODE.to_string()])),
-        ]);
+        let d = device(&[(fx::MODE, ours()), (fx::MODE_STREAMING, default_mode())]);
         let p = plan(&d, true);
         assert!(p.already);
         assert!(p.changes.is_empty());
-        assert_eq!(p.placement, Placement::Endpoint);
+        assert_eq!(p.placement, Placement::Mode);
 
-        // Without its modes (set up by an earlier version, or a driver
-        // update took them): they come back, nothing else.
-        let p = plan(&device(&[(fx::ENDPOINT, ours())]), true);
+        // Without its modes (a driver update took them): they come back,
+        // nothing else.
+        let p = plan(&device(&[(fx::MODE, ours())]), true);
         assert!(p.already);
         assert_eq!(p.changes.len(), 1);
-        assert_eq!(p.changes[0].name, fx::ENDPOINT_MODES);
+        assert_eq!(p.changes[0].name, fx::MODE_STREAMING);
 
         // Enhancements switched off since: on again, nothing else.
         let mut d = d;
@@ -619,33 +646,33 @@ mod tests {
         assert_eq!(p.changes.len(), 1);
         assert_eq!(p.changes[0].store, Store::Properties);
 
-        let list = RegValue::list(&[format_guid(APO_CLSID), format_guid(SPEAKER_GUARD)]);
-        let d = device(&[(fx::COMPOSITE_ENDPOINT, list)]);
-        assert_eq!(plan(&d, true).placement, Placement::CompositeEndpoint);
+        let list = RegValue::list(&[format_guid(APO_CLSID), format_guid(REALTEK_MFX)]);
+        let d = device(&[(fx::COMPOSITE_MODE, list)]);
+        assert_eq!(plan(&d, true).placement, Placement::CompositeMode);
         assert_eq!(device(&[(fx::POST_MIX, ours())]).placement(), Some(Placement::PostMix));
     }
 
     #[test]
     fn a_value_that_is_not_a_class_id_is_kept_but_not_hosted() {
-        let d = device(&[(fx::ENDPOINT, RegValue::text("not a class id"))]);
+        let d = device(&[(fx::MODE, RegValue::text("not a class id"))]);
         let p = plan(&d, true);
         assert_eq!(p.hosted, None);
         assert_eq!(remove(apply(d.clone(), &p), &p), d);
         // Nor is the APO itself, should it be found where it is not set up.
-        assert_eq!(hosted_in(&device(&[(fx::ENDPOINT, ours())]), fx::ENDPOINT), None);
+        assert_eq!(hosted_in(&device(&[(fx::MODE, ours())]), fx::MODE), None);
     }
 
     #[test]
     fn removal_after_a_driver_update_keeps_the_drivers_values() {
-        let d = device(&[(fx::ENDPOINT, guid(REALTEK_EFX))]);
+        let d = device(&[(fx::MODE, guid(REALTEK_MFX))]);
         let p = plan(&d, true);
         let mut after = apply(d, &p);
         // The driver was updated and wrote its own values again.
-        after.set(Store::Fx, fx::ENDPOINT, Some(guid(SPEAKER_GUARD)));
+        after.set(Store::Fx, fx::MODE, Some(guid(SPEAKER_GUARD)));
         let removed = remove(after.clone(), &p);
         // Its effect stays; the modes the APO added go.
         let mut expected = after;
-        expected.set(Store::Fx, fx::ENDPOINT_MODES, None);
+        expected.set(Store::Fx, fx::MODE_STREAMING, None);
         assert_eq!(removed, expected);
         // A list it wrote with the APO still in it loses only the APO.
         let c = &p.changes[0];
@@ -658,7 +685,7 @@ mod tests {
 
     #[test]
     fn placements_have_distinct_names() {
-        let names = [Placement::CompositeEndpoint, Placement::Endpoint, Placement::PostMix].map(Placement::name);
+        let names = [Placement::CompositeMode, Placement::Mode, Placement::PostMix].map(Placement::name);
         assert!(names.iter().enumerate().all(|(i, n)| !names[..i].contains(n)));
     }
 }

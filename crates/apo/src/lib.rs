@@ -123,7 +123,7 @@ mod exports {
         if !outer.is_null() {
             return CLASS_E_NOAGGREGATION;
         }
-        catch_unwind(AssertUnwindSafe(|| {
+        let hr = catch_unwind(AssertUnwindSafe(|| {
             static SYSTEM: System = System;
             let object = Apo::create(&SYSTEM);
             // SAFETY: a fresh object with one reference, which is given up
@@ -133,7 +133,10 @@ mod exports {
                 unknown.query(&*iid, out)
             }
         }))
-        .unwrap_or(E_UNEXPECTED)
+        .unwrap_or(E_UNEXPECTED);
+        // SAFETY: checked for null.
+        debug_log(&format!("created, as {:?}: {hr:?}", unsafe { *iid }));
+        hr
     }
 
     unsafe extern "system" fn factory_lock_server(_this: *mut c_void, _lock: BOOL) -> HRESULT {
@@ -155,12 +158,17 @@ mod exports {
         }
         // SAFETY: checked for null.
         unsafe {
-            debug_log(&format!("process {} asked for {:?}", GetCurrentProcessId(), *clsid));
             if *clsid != GUID::from_u128(APO_CLSID) {
                 *out = std::ptr::null_mut();
                 return CLASS_E_CLASSNOTAVAILABLE;
             }
-            factory_query_interface(factory(), iid, out)
+            let hr = factory_query_interface(factory(), iid, out);
+            debug_log(&format!(
+                "process {} asked for the class, as {:?}: {hr:?}",
+                GetCurrentProcessId(),
+                iid.as_ref()
+            ));
+            hr
         }
     }
 

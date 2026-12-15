@@ -416,8 +416,8 @@ fn describe(plan: &Plan, was_off: bool) -> String {
         })
         .unwrap_or_default();
     let place = match plan.placement {
-        Placement::CompositeEndpoint => "first among the device's final effects".to_string(),
-        Placement::Endpoint => format!("as the device's final effect{hosted}"),
+        Placement::CompositeMode => "after the mix, first among the device's effects there".to_string(),
+        Placement::Mode => format!("after the mix{hosted}"),
         Placement::PostMix => format!("after the mix (older driver){hosted}"),
     };
     let mut text = if plan.already {
