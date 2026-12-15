@@ -3,6 +3,7 @@
 // Without this, Windows opens a console window next to the GUI.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod apo;
 mod backend;
 mod background;
 mod bridge;
@@ -71,6 +72,38 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         run: Option<f32>,
     },
+    /// Set up, remove or check the component that levels inside Windows'
+    /// audio engine
+    #[cfg(windows)]
+    #[command(subcommand)]
+    Apo(ApoCommand),
+}
+
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum ApoCommand {
+    /// Set it up on output devices (Windows asks for administrator rights)
+    Install {
+        /// Output device to set it up on, an id from `sounds-good apo status`; repeat for several [default: every
+        /// output device but virtual cables]
+        #[arg(long = "device", value_name = "ID")]
+        devices: Vec<String>,
+        /// Where to write what was done (for the copy started as administrator)
+        #[arg(long, hide = true)]
+        report: Option<PathBuf>,
+    },
+    /// Remove it from output devices, putting back what they had (Windows
+    /// asks for administrator rights)
+    Uninstall {
+        /// Output device to remove it from; repeat for several [default: all, and remove it from Windows]
+        #[arg(long = "device", value_name = "ID")]
+        devices: Vec<String>,
+        /// Where to write what was done (for the copy started as administrator)
+        #[arg(long, hide = true)]
+        report: Option<PathBuf>,
+    },
+    /// Show where it is set up, and what it does on each output device
+    Status,
 }
 
 #[derive(clap::Args)]
@@ -155,6 +188,8 @@ fn main() -> anyhow::Result<()> {
             print_diagnostics(run);
             Ok(())
         }
+        #[cfg(windows)]
+        Some(Command::Apo(command)) => apo_command(command),
         Some(Command::ConfigPath) => {
             match Settings::path() {
                 Some(path) => println!("{}", path.display()),
@@ -215,6 +250,61 @@ fn process_file(input: PathBuf, output: PathBuf, preset: Option<String>) -> anyh
         "{:.1} s of audio processed {:.0}x faster than real time",
         outcome.seconds, outcome.speed
     );
+    Ok(())
+}
+
+/// `sounds-good apo …`. Setting up and removing need administrator rights:
+/// without them, the program starts itself again as administrator (Windows
+/// asks), and prints what that copy reports.
+#[cfg(windows)]
+fn apo_command(command: ApoCommand) -> anyhow::Result<()> {
+    use apo::system;
+
+    let (verb, devices, report) = match command {
+        ApoCommand::Status => {
+            let status = system::status()?;
+            let mapping = sounds_good_link::file::link_path()
+                .ok()
+                .and_then(|path| sounds_good_link::file::Mapping::open(&path, false).ok());
+            print!(
+                "{}",
+                system::status_text(&status, mapping.as_ref().and_then(|m| m.region()))
+            );
+            return Ok(());
+        }
+        ApoCommand::Install { devices, report } => ("install", devices, report),
+        ApoCommand::Uninstall { devices, report } => ("uninstall", devices, report),
+    };
+    if report.is_none() && !system::is_elevated() {
+        let mut args = vec!["apo".to_string(), verb.to_string()];
+        for id in &devices {
+            args.push("--device".into());
+            args.push(id.clone());
+        }
+        let (ok, text) = system::run_elevated(&args)?;
+        if !text.is_empty() {
+            println!("{text}");
+        }
+        if !ok {
+            bail!("the {verb} did not complete");
+        }
+        return Ok(());
+    }
+    let result = match verb {
+        "install" => system::install(&devices),
+        _ => system::uninstall(&devices),
+    };
+    match report {
+        None => println!("{}", result?),
+        Some(path) => {
+            let text = match &result {
+                Ok(text) => text.clone(),
+                Err(e) => format!("error: {e:#}"),
+            };
+            std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+            result?;
+        }
+    }
     Ok(())
 }
 

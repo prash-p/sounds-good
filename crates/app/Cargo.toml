@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 sounds-good-dsp = { path = "../dsp", features = ["serde"] }
+# What the window and the audio engine component (Windows) share.
+sounds-good-link = { path = "../link" }
 anyhow = "1"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
@@ -27,16 +29,26 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 winresource = { version = "0.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-# Already used by the audio library; for reading the system volume.
+# Already used by the audio library; for reading the system volume, and for
+# setting up the audio engine component.
 windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

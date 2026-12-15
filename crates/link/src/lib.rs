@@ -35,6 +35,19 @@ pub use region::{flags, Control, Region, Slot, SlotState, SLOTS};
 /// The APO's COM class id, `{545AEFC6-2740-41FE-986F-B67FDB4C5275}`.
 pub const APO_CLSID: u128 = 0x545aefc6_2740_41fe_986f_b67fdb4c5275;
 
+/// The name the audio engine shows for the APO.
+pub const APO_NAME: &str = "Sounds Good";
+
+/// The APO's copyright line.
+pub const APO_COPYRIGHT: &str = "Sounds Good contributors, MIT License";
+
+/// The APO's major and minor version: those of this crate, which moves in
+/// step with the rest.
+pub fn apo_version() -> (u32, u32) {
+    let mut parts = env!("CARGO_PKG_VERSION").split('.').map(|p| p.parse().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
 /// Identifies the shared file's contents.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SGlk");
 

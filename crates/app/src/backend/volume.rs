@@ -81,7 +81,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(super) use imp::init_com;
+pub use imp::init_com;
 
 #[cfg(target_os = "macos")]
 mod imp {
