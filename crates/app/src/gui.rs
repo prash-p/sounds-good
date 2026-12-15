@@ -298,6 +298,7 @@ impl Core {
             Status::Stopped => "Stopped".to_string(),
             Status::Starting => "Starting…".to_string(),
             Status::Error(message) => format!("{message}. Trying again…"),
+            Status::NeedsUser(message) => message,
             Status::Running(_) if !self.params().enabled => "Off".to_string(),
             Status::Running(_) => format!("On: {}{automatic}", preset.map_or("custom settings", |p| p.name())),
         };
@@ -414,6 +415,9 @@ struct App<'a> {
     /// macOS: whether the app was in front at the last look.
     #[cfg(target_os = "macos")]
     was_active: bool,
+    /// Windows: setting up the route inside the audio engine.
+    #[cfg(windows)]
+    setup: crate::apo::setup::Setup,
 }
 
 impl<'a> App<'a> {
@@ -446,6 +450,8 @@ impl<'a> App<'a> {
             closing_to_background: false,
             #[cfg(target_os = "macos")]
             was_active: true,
+            #[cfg(windows)]
+            setup: Default::default(),
         }
     }
 
@@ -462,6 +468,8 @@ impl<'a> App<'a> {
 
     /// Housekeeping done once per frame.
     fn tick(&mut self) {
+        #[cfg(windows)]
+        self.setup_tick();
         let blocks = self.core.shared.blocks.load(Relaxed);
         if blocks != self.last_blocks {
             self.last_blocks = blocks;
@@ -505,6 +513,7 @@ impl<'a> App<'a> {
             Status::Starting => (WARN_COLOR, "Starting…".to_string()),
             Status::Stopped => (INPUT_COLOR, "Stopped".to_string()),
             Status::Error(message) => (ERROR_COLOR, format!("{message}. Trying again…")),
+            Status::NeedsUser(message) => (WARN_COLOR, message.clone()),
         };
         ui.horizontal_wrapped(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -944,9 +953,14 @@ impl<'a> App<'a> {
                     device_picker(ui, "capture", &mut self.core.settings.capture_device, &captures);
                     ui.end_row();
                 }
-                ui.label("Play on");
-                device_picker(ui, "output", &mut self.core.settings.output_device, &outputs);
-                ui.end_row();
+                if concrete == Route::Apo {
+                    #[cfg(windows)]
+                    self.setup_devices(ui);
+                } else {
+                    ui.label("Play on");
+                    device_picker(ui, "output", &mut self.core.settings.output_device, &outputs);
+                    ui.end_row();
+                }
 
                 if let Some(error) = error {
                     ui.label("");
@@ -993,6 +1007,8 @@ impl<'a> App<'a> {
                 ui.horizontal(|ui| {
                     if ui.button("Refresh devices").clicked() {
                         self.devices = None;
+                        #[cfg(windows)]
+                        self.setup.refresh();
                     }
                     if self.core.engine.is_running() {
                         if ui.button("Stop").clicked() {
@@ -1005,12 +1021,23 @@ impl<'a> App<'a> {
                 ui.end_row();
             });
 
-        if backend::resolve(self.core.settings.route) == Route::Devices {
-            ui.add_space(4.0);
-            ui.weak(
-                "Send your system's sound to a virtual or unused output device, pick that under \
-                 \"Capture from\", and pick your speakers or headphones under \"Play on\".",
-            );
+        match backend::resolve(self.core.settings.route) {
+            Route::Devices => {
+                ui.add_space(4.0);
+                ui.weak(
+                    "Send your system's sound to a virtual or unused output device, pick that under \
+                     \"Capture from\", and pick your speakers or headphones under \"Play on\".",
+                );
+                if backend::available_routes().contains(&Route::Apo) {
+                    ui.weak(
+                        "Or choose \"Inside Windows' audio engine\" above: no virtual device, and about \
+                         1.5 ms of delay instead of more than 100.",
+                    );
+                }
+            }
+            #[cfg(windows)]
+            Route::Apo => self.setup_notes(ui),
+            _ => {}
         }
 
         if self.core.settings.route != before.route {
@@ -1317,6 +1344,8 @@ impl eframe::App for App<'_> {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 self.header(ui);
+                #[cfg(windows)]
+                self.setup_card(ui);
                 ui.add_space(10.0);
                 self.presets(ui);
                 ui.add_space(12.0);
@@ -1358,6 +1387,221 @@ impl eframe::App for App<'_> {
             self.core.engine.stop();
         }
     }
+}
+
+/// Windows: setting up the route inside the audio engine.
+#[cfg(windows)]
+impl App<'_> {
+    /// Notices when an action ended, and starts the route again with what
+    /// it changed.
+    fn setup_tick(&mut self) {
+        if !self.setup.finished() {
+            return;
+        }
+        self.devices = None;
+        let installed = self.setup.last.as_ref().is_some_and(|r| r.ok);
+        if self.core.engine.is_running() || installed {
+            self.core.engine.start(self.core.settings.clone());
+        }
+    }
+
+    /// What the user has to do for the sound to be processed, under the
+    /// status line; nothing when all is well.
+    fn setup_card(&mut self, ui: &mut egui::Ui) {
+        use crate::apo::setup::Action;
+        use crate::apo::state::Need;
+        use crate::apo::system;
+
+        let resolved = backend::resolve(self.core.settings.route);
+        // Someone still on the cable, who has not chosen it: tell them.
+        let offer = resolved == Route::Devices
+            && self.core.settings.route == Route::Auto
+            && backend::available_routes().contains(&Route::Apo);
+        if resolved != Route::Apo && !offer {
+            return;
+        }
+        if let Some(action) = self.setup.busy() {
+            let doing = action.doing();
+            card(ui, None, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(format!(
+                        "{doing} Windows asks for permission, then restarts its sound for a moment."
+                    ));
+                });
+            });
+            return;
+        }
+        let failed = self.setup.last.as_ref().filter(|r| !r.ok).map(|r| r.text.clone());
+        let failed = failed.as_deref();
+        let need = if offer { None } else { Some(self.setup.need()) };
+        let mut start = None;
+        let mut open_settings = false;
+        match &need {
+            None => card(ui, failed, |ui| {
+                ui.label(RichText::new("Less delay, and no cable").strong());
+                ui.label(
+                    "Sounds Good can now work inside Windows' audio engine: about 1.5 ms of delay \
+                     instead of more than 100, without the virtual cable.",
+                );
+                if ui
+                    .button("Set it up")
+                    .on_hover_text("Windows asks for permission")
+                    .clicked()
+                {
+                    start = Some(Action::Install(Vec::new()));
+                }
+            }),
+            Some(Need::Nothing) if failed.is_none() => {}
+            Some(Need::Nothing) => card(ui, failed, |_| {}),
+            Some(Need::Unsupported(why)) => card(ui, failed, |ui| {
+                ui.colored_label(
+                    WARN_COLOR,
+                    format!(
+                        "Sounds Good cannot work inside Windows' audio engine here: {why}. Under \
+                         \"Devices and routing\", choose \"Between two devices\" instead."
+                    ),
+                );
+            }),
+            Some(Need::Install) => card(ui, failed, |ui| {
+                ui.label(RichText::new("One more step").strong());
+                ui.label(
+                    "Sounds Good works inside Windows' audio engine, where it is set up once. \
+                     Windows asks for permission.",
+                );
+                if ui.button("Set it up").clicked() {
+                    start = Some(Action::Install(Vec::new()));
+                }
+            }),
+            Some(Need::Update) => card(ui, failed, |ui| {
+                ui.label("This version of Sounds Good comes with a new version of its part in Windows' audio engine.");
+                if ui
+                    .button("Update it")
+                    .on_hover_text("Windows asks for permission")
+                    .clicked()
+                {
+                    start = Some(Action::Install(Vec::new()));
+                }
+            }),
+            Some(Need::Device { id, name, problem }) => card(ui, failed, |ui| {
+                ui.label(format!("{problem}, which Windows plays on now."));
+                if ui
+                    .button(format!("Set it up for {name}"))
+                    .on_hover_text("Windows asks for permission")
+                    .clicked()
+                {
+                    start = Some(Action::Install(vec![id.clone()]));
+                }
+            }),
+            Some(Need::Cable { name }) => card(ui, failed, |ui| {
+                ui.label(format!(
+                    "Windows plays on {name}, the virtual cable Sounds Good used before, so nothing \
+                     you hear goes through it. Choose your speakers or headphones as Windows' output."
+                ));
+                if ui.button("Open sound settings").clicked() {
+                    open_settings = true;
+                }
+            }),
+        }
+        if open_settings {
+            system::open_sound_settings();
+        }
+        if let Some(action) = start {
+            self.setup.start(action);
+        }
+    }
+
+    /// The output devices and where the route is set up, in the routing
+    /// grid.
+    fn setup_devices(&mut self, ui: &mut egui::Ui) {
+        use crate::apo::setup::Action;
+
+        let status = self.setup.status().cloned().map_err(str::to_string);
+        let busy = self.setup.busy().is_some();
+        let mut start = None;
+        ui.label("Output devices").on_hover_text(
+            "Windows chooses where the sound plays; Sounds Good processes it on each device it is set up on",
+        );
+        ui.vertical(|ui| match &status {
+            Err(e) => {
+                ui.colored_label(ERROR_COLOR, e);
+            }
+            Ok(status) if status.devices.is_empty() => {
+                ui.weak("No output devices");
+            }
+            Ok(status) => {
+                for device in &status.devices {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut name = RichText::new(&device.endpoint.name);
+                        if device.endpoint.is_default {
+                            name = name.strong();
+                        }
+                        ui.label(name);
+                        let (color, state) = match device.problem() {
+                            None => (OK_COLOR, "set up".to_string()),
+                            Some(_) if device.enhancements_off => (WARN_COLOR, "enhancements off".into()),
+                            Some(_) if device.is_removable() => (WARN_COLOR, "taken out by a driver update".into()),
+                            Some(_) => (INPUT_COLOR, "not set up".into()),
+                        };
+                        ui.colored_label(color, state);
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if !device.is_ready() && ui.small_button("Set up").clicked() {
+                                start = Some(Action::Install(vec![device.endpoint.id.clone()]));
+                            }
+                            if device.is_removable() && ui.small_button("Remove").clicked() {
+                                start = Some(Action::Uninstall(vec![device.endpoint.id.clone()]));
+                            }
+                        });
+                    });
+                }
+            }
+        });
+        ui.end_row();
+        if let Some(action) = start {
+            self.setup.start(action);
+        }
+    }
+
+    /// Under the routing grid: what the route is, and taking it away.
+    fn setup_notes(&mut self, ui: &mut egui::Ui) {
+        use crate::apo::setup::Action;
+
+        ui.add_space(4.0);
+        ui.weak(
+            "Windows' sound settings choose where the sound plays, and the volume keys work as \
+             usual. Sounds Good processes the sound inside Windows' audio engine, on each device \
+             it is set up on, while this app runs.",
+        );
+        if let Some(report) = &self.setup.last {
+            let color = if report.ok { INPUT_COLOR } else { ERROR_COLOR };
+            ui.colored_label(color, &report.text);
+        }
+        let installed = self.setup.status().is_ok_and(|s| s.installed.is_some());
+        if installed {
+            ui.add_enabled_ui(self.setup.busy().is_none(), |ui| {
+                if ui
+                    .button("Remove from Windows")
+                    .on_hover_text("Takes Sounds Good out of every output device, putting back what they had")
+                    .clicked()
+                {
+                    self.setup.start(Action::Uninstall(Vec::new()));
+                }
+            });
+        }
+    }
+}
+
+/// A notice that stands out, with what went wrong last, if anything.
+#[cfg(windows)]
+fn card(ui: &mut egui::Ui, failed: Option<&str>, contents: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(6.0);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        contents(ui);
+        if let Some(text) = failed {
+            ui.colored_label(ERROR_COLOR, text);
+        }
+    });
 }
 
 fn legend(ui: &mut egui::Ui, color: Color32, text: &str) {

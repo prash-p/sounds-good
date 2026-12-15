@@ -21,6 +21,8 @@ pub enum Route {
     Tap,
     /// Any platform: capture from one device, play on another.
     Devices,
+    /// Windows: inside the audio engine, as an effect of the output devices.
+    Apo,
 }
 
 impl Route {
@@ -30,6 +32,7 @@ impl Route {
             Route::PipeWire => "PipeWire virtual device",
             Route::Tap => "System audio tap",
             Route::Devices => "Between two devices",
+            Route::Apo => "Inside Windows' audio engine",
         }
     }
 }

@@ -93,6 +93,9 @@ pub enum Status {
     Running(String),
     /// Something went wrong; the engine retries periodically.
     Error(String),
+    /// Something the user has to do first (grant a permission, set
+    /// something up); the engine waits to be started again.
+    NeedsUser(String),
 }
 
 /// Everything the UI and the audio threads exchange.
@@ -189,6 +192,12 @@ impl Shared {
         self.generation.fetch_add(1, Relaxed);
     }
 
+    /// Changes whenever the settings do.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Relaxed)
+    }
+
     pub fn params(&self) -> Params {
         let a: [f32; Params::FIELDS] = std::array::from_fn(|i| self.params[i].get());
         Params::from_array(&a, self.enabled.load(Relaxed))
@@ -231,7 +240,7 @@ impl Shared {
         }
     }
 
-    fn publish_meters(&self, m: &Meters) {
+    pub(crate) fn publish_meters(&self, m: &Meters) {
         let values = [
             m.input_lufs,
             m.output_lufs,

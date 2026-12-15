@@ -52,10 +52,10 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, OpenProcessToken, WaitForSingleObject, INFINITE,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_ProgramFiles, SHGetKnownFolderPath, ShellExecuteExW, KNOWN_FOLDER_FLAG, SEE_MASK_NOASYNC,
+    FOLDERID_ProgramFiles, SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW, KNOWN_FOLDER_FLAG, SEE_MASK_NOASYNC,
     SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 use sounds_good_link::file::{data_dir, link_path, Mapping};
 use sounds_good_link::{
@@ -65,6 +65,7 @@ use sounds_good_link::{
 
 use super::plan::{self, fx, Change, Placement, Plan, RegValue, Store};
 use super::registry::Key;
+use super::state::{DeviceStatus, Endpoint, Installed, Status};
 use crate::backend::looks_virtual;
 
 /// The DLL's file name, next to the program and once installed.
@@ -99,70 +100,6 @@ fn device_key(endpoint_id: &str) -> Option<String> {
 
 // What is set up.
 
-/// An output device.
-#[derive(Clone, Debug)]
-pub struct Endpoint {
-    pub id: String,
-    pub name: String,
-    /// Plugged in and enabled (as opposed to a jack with nothing in it).
-    pub active: bool,
-    pub is_default: bool,
-}
-
-/// The installed component.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Installed {
-    /// The program's version that installed it.
-    pub version: String,
-    /// The version of the shared file's layout it speaks.
-    pub link_version: u32,
-    pub dll: PathBuf,
-    pub dll_present: bool,
-}
-
-impl Installed {
-    /// Whether it is the one this program comes with, and complete.
-    pub fn is_current(&self) -> bool {
-        self.version == env!("CARGO_PKG_VERSION") && self.link_version == LAYOUT_VERSION && self.dll_present
-    }
-}
-
-/// An output device, as far as the APO is concerned.
-#[derive(Clone, Debug)]
-pub struct DeviceStatus {
-    pub endpoint: Endpoint,
-    /// Where the APO is in the device's effects, if it is.
-    pub placement: Option<Placement>,
-    /// Sounds Good set it up here (it may have been taken out since, by a
-    /// driver update).
-    pub recorded: bool,
-    /// The device's own effect the APO runs after it.
-    pub hosted: Option<u128>,
-    /// "Audio enhancements" are off for the device: no effect loads.
-    pub enhancements_off: bool,
-}
-
-impl DeviceStatus {
-    /// What is the matter, in a few words, when it is not ready.
-    pub fn problem(&self) -> Option<String> {
-        let name = &self.endpoint.name;
-        Some(match (self.placement, self.recorded, self.enhancements_off) {
-            (Some(_), _, false) => return None,
-            (Some(_), _, true) => format!("audio enhancements are switched off for {name}"),
-            (None, true, _) => format!("a driver update took Sounds Good out of {name}"),
-            (None, false, _) => format!("Sounds Good is not set up for {name}"),
-        })
-    }
-}
-
-/// Where the APO stands on this computer.
-#[derive(Clone, Debug)]
-pub struct Status {
-    pub installed: Option<Installed>,
-    /// The output devices, the default first.
-    pub devices: Vec<DeviceStatus>,
-}
-
 /// Reads where the APO stands. Needs no administrator rights.
 pub fn status() -> Result<Status> {
     let installed = installed()?;
@@ -174,7 +111,8 @@ pub fn status() -> Result<Status> {
     Ok(Status { installed, devices })
 }
 
-fn installed() -> Result<Option<Installed>> {
+/// The installed component, if any.
+pub fn installed() -> Result<Option<Installed>> {
     let Some(ours) = Key::open(REGISTRY_KEY)? else {
         return Ok(None);
     };
@@ -241,16 +179,7 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
         for i in 0..list.GetCount()? {
             let device = list.Item(i)?;
             let Some(id) = endpoint_id(&device) else { continue };
-            let name = device
-                .OpenPropertyStore(STGM_READ)
-                .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
-                .and_then(|value| PropVariantToStringAlloc(&value))
-                .map(|p| {
-                    let text = p.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(p.0 as *const _));
-                    text
-                })
-                .unwrap_or_else(|_| id.clone());
+            let name = friendly_name(&device).unwrap_or_else(|| id.clone());
             out.push(Endpoint {
                 is_default: default.as_deref() == Some(id.as_str()),
                 active: device.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE),
@@ -259,6 +188,54 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
             });
         }
         Ok(out)
+    }
+}
+
+/// The device Windows plays on by default, if there is one.
+pub fn default_endpoint() -> Option<Endpoint> {
+    crate::backend::volume::init_com();
+    // SAFETY: as in `endpoints`.
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let id = endpoint_id(&device)?;
+        Some(Endpoint {
+            name: friendly_name(&device).unwrap_or_else(|| id.clone()),
+            active: true,
+            is_default: true,
+            id,
+        })
+    }
+}
+
+fn friendly_name(device: &IMMDevice) -> Option<String> {
+    // SAFETY: as in `endpoints`.
+    unsafe {
+        let value = device
+            .OpenPropertyStore(STGM_READ)
+            .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
+            .ok()?;
+        let p = PropVariantToStringAlloc(&value).ok()?;
+        let text = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        text
+    }
+}
+
+/// Opens Windows' sound settings, where the output device is chosen.
+pub fn open_sound_settings() {
+    let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+    let target: Vec<u16> = "ms-settings:sound".encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -287,14 +264,21 @@ pub struct Activity {
 }
 
 impl Activity {
-    /// Whether sound goes through it right now.
+    /// Whether the device plays now (sound, or silence between sounds).
     pub fn is_playing(&self) -> bool {
-        self.state.flags & flags::PROCESSING != 0 && self.age_ms < PLAYING_WITHIN_MS
+        self.age_ms < PLAYING_WITHIN_MS
+    }
+
+    /// Whether what it plays is processed, rather than passed through (as
+    /// it is while no window runs, or the processing is switched off).
+    pub fn is_processing(&self) -> bool {
+        self.is_playing() && self.state.flags & flags::PROCESSING != 0
     }
 }
 
 /// How recent the last report must be for the device to count as playing:
-/// the APO reports on every block (10 ms) while sound plays.
+/// the APO reports on every block (10 ms) while the device plays, which
+/// Windows keeps doing for a while after the last sound.
 const PLAYING_WITHIN_MS: u64 = 2_000;
 
 /// Milliseconds since Windows started, the clock of the shared file.
@@ -311,6 +295,23 @@ pub fn activity(region: &Region, endpoint_id: &str, now_ms: u64) -> Option<Activ
         age_ms: now_ms - state.updated_ms,
         state,
     })
+}
+
+/// Where the APO stands, in words, with what it last said on each device:
+/// for `sounds-good apo status` and the diagnostics.
+pub fn report() -> String {
+    let mut text = match status() {
+        Ok(status) => {
+            let mapping = link_path().ok().and_then(|path| Mapping::open(&path, false).ok());
+            status_text(&status, mapping.as_ref().and_then(|m| m.region()))
+        }
+        Err(e) => format!("Could not read where it stands: {e:#}\n"),
+    };
+    if let Some(problem) = architecture_problem() {
+        text.push_str(&format!("Not available here: {problem}\n"));
+    }
+    text.push_str(&format!("Windows build {}\n", windows_build()));
+    text
 }
 
 /// Where the APO stands, in words, with what it last said on each device
@@ -372,8 +373,10 @@ pub fn status_text(status: &Status, region: Option<&Region>) -> String {
 fn activity_text(a: &Activity) -> String {
     let s = &a.state;
     let mut parts = Vec::new();
-    if a.is_playing() {
-        parts.push("playing".to_string());
+    if a.is_processing() {
+        parts.push("playing, processed".to_string());
+    } else if a.is_playing() {
+        parts.push("playing, passed through unprocessed (no window runs, or it is switched off)".to_string());
     } else {
         parts.push(format!("idle, last played {} s ago", a.age_ms / 1000));
     }
