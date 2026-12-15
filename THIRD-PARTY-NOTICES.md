@@ -1,8 +1,17 @@
 # Third-party notices
 
+## Demo animation
+
+The demo animation (`docs/demo.webp`) is not part of the program. It shows excerpts of the film
+*Tears of Steel*, (CC) Blender Foundation | [mango.blender.org](https://mango.blender.org),
+licensed under [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/).
+The excerpts are shortened and shown both as released and as processed by Sounds Good.
+
+## In the program
+
 Sounds Good includes the following, compiled into the program.
 
-## Silero VAD
+### Silero VAD
 
 The speech detector is a Rust rewrite of the network of [Silero VAD](https://github.com/snakers4/silero-vad)
 version 6 (the 16 kHz model), and uses its trained weights.

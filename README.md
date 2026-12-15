@@ -1,5 +1,9 @@
 # Sounds Good
 
+<img src="docs/demo.webp" width="100%" alt="Demo: a film's whispered dialogue is followed by a gunfight 22 dB louder. With Sounds Good running, the app's loudness graph and meters show the dialogue lifted and the gunfight turned down, and the jump shrinks to 7 dB. Then the presets, fine tuning, automatic presets and surround settings">
+
+<sub>Film: <i>Tears of Steel</i>, (CC) Blender Foundation, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</sub>
+
 Evens out the volume of whatever your computer is playing. Quiet dialogue comes up and stands out
 from the music and effects around it, loud action scenes and soundtracks come down, and nothing
 ever jumps out at you, so you can stop riding the volume control during a film.
