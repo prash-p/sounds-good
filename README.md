@@ -131,8 +131,18 @@ audio is being captured; nothing is recorded or leaves the program.
 The volume keys now act on BlackHole rather than on your speakers, so use the *Volume* slider in
 the window. To go back, make your speakers the output again.
 
-A downloaded copy of the app is not signed with an Apple developer
-certificate, so the first time it has to be opened with right-click › *Open*.
+**The first start.** A downloaded copy of the app is not yet signed with an Apple developer
+certificate, so macOS refuses to open it the first time ("Apple could not verify…"). How to let
+it through depends on the version:
+
+- **macOS 15 (Sequoia) and later.** Try to open it once and close the warning with *Done*. Then
+  go to *System Settings › Privacy & Security*, scroll down to *Security*, click *Open Anyway*
+  next to the line about Sounds Good, and confirm with your password. (Right-click › *Open*,
+  which used to do this, no longer does since macOS 15.)
+- **macOS 14.** Right-click the app › *Open*, then *Open* in the dialog.
+
+Either way this is needed once; after that it opens normally. If you prefer the terminal,
+`xattr -dr com.apple.quarantine "/Applications/Sounds Good.app"` does the same.
 
 ### Windows
 
@@ -146,6 +156,9 @@ of [what that costs in delay](#delay) before you set it up.
 3. Start Sounds Good. It listens at the cable's other end (**CABLE Output**) and plays the
    processed sound on your first real output device. If that is the wrong one (a monitor without
    speakers, for instance), pick the right one under *Devices and routing*.
+
+The program is not yet signed with a code-signing certificate, so the first time Windows may show
+"Windows protected your PC". Click *More info*, then *Run anyway*.
 
 The Windows volume keys now act on the cable rather than on your speakers, so use the *Volume*
 slider in the window or the volume control of the speakers themselves.
