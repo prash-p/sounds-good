@@ -4,13 +4,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod background;
 mod bridge;
 mod config;
 mod diagnostics;
 mod engine;
 mod gui;
+mod login;
 mod offline;
 mod shared;
+mod tray;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -36,6 +39,9 @@ use shared::{Shared, Status};
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    /// Open without the window, processing (how the login item starts it)
+    #[arg(long, hide = true)]
+    background: bool,
 }
 
 #[derive(Subcommand)]
@@ -119,10 +125,11 @@ fn load_settings() -> Settings {
 
 fn main() -> anyhow::Result<()> {
     diagnostics::init_logging();
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    match cli.command {
         None => {
             detach_own_console();
-            gui::run(load_settings())
+            gui::run(load_settings(), cli.background)
         }
         Some(Command::Run(args)) => run_headless(args),
         Some(Command::Devices) => list_devices(),

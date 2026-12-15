@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,10 +11,13 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, S
 use sounds_good_dsp::{Meters, Preset};
 
 use crate::backend::{self, DeviceInfo, DeviceList};
+use crate::background::{self, Claim, Command, Remote};
 use crate::config::{Route, Settings};
 use crate::diagnostics;
 use crate::engine::Engine;
+use crate::login;
 use crate::shared::{Shared, Status};
+use crate::tray::{self, Tray, TrayState};
 
 /// How much loudness history the graph shows.
 const HISTORY: Duration = Duration::from_secs(30);
@@ -23,6 +27,14 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// How long "Copied" stays up after copying the diagnostics.
 const COPIED_NOTICE: Duration = Duration::from_secs(8);
+/// How often a hidden window checks for things to do.
+const HIDDEN_INTERVAL: Duration = Duration::from_millis(250);
+/// Without a window (Linux), how often to save and update the tray icon.
+const WINDOWLESS_INTERVAL: Duration = Duration::from_secs(1);
+/// Closing the window hides it on Windows and macOS: the tray icon needs the
+/// window's event loop to keep running. On Linux the window really closes,
+/// and opens again when asked (Wayland has no hidden windows).
+const HIDES_WINDOW: bool = cfg!(not(target_os = "linux"));
 /// No audio blocks for this long means nothing is playing.
 const IDLE_AFTER: Duration = Duration::from_millis(400);
 /// Loudness range of the graph, LUFS.
@@ -37,21 +49,209 @@ const OK_COLOR: Color32 = Color32::from_rgb(46, 160, 90);
 const WARN_COLOR: Color32 = Color32::from_rgb(214, 160, 40);
 const ERROR_COLOR: Color32 = Color32::from_rgb(210, 70, 60);
 
-pub fn run(settings: Settings) -> anyhow::Result<()> {
+/// Runs the app until it is quit. With `background`, it starts processing
+/// without showing the window (the login item does that).
+pub fn run(settings: Settings, background: bool) -> anyhow::Result<()> {
+    let (remote, commands) = Remote::new();
+    let _instance = match background::claim(&remote) {
+        Claim::AlreadyRunning => {
+            log::info!("Sounds Good is already running; brought its window up");
+            return Ok(());
+        }
+        Claim::First(listening) => listening,
+    };
+
+    let start = background || settings.autostart;
+    let mut core = Core::new(settings, start);
+    if !HIDES_WINDOW {
+        core.start_tray(&remote);
+    }
+
+    let mut show = !background;
+    let mut shown_before = false;
+    loop {
+        if show || HIDES_WINDOW {
+            match window(&mut core, &remote, &commands, show) {
+                Ok(Outcome::Background) if !HIDES_WINDOW => {
+                    log::info!("window closed; still processing");
+                }
+                Ok(_) => break,
+                // Opening it again failed: better keep processing than quit.
+                // (Windows and macOS need the window for the icon, though.)
+                Err(e) if !HIDES_WINDOW && (shown_before || background) => log::error!("{e:#}"),
+                Err(e) => return Err(e),
+            }
+            show = false;
+            shown_before = true;
+        }
+        // Linux, between windows.
+        match commands.recv_timeout(WINDOWLESS_INTERVAL) {
+            Ok(Command::Show) => show = true,
+            Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(command) => core.apply(command),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        core.tick();
+    }
+    core.shut_down();
+    Ok(())
+}
+
+/// How a window ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Quit,
+    /// Closed, to keep processing without it.
+    Background,
+}
+
+/// Opens the window and runs it until it closes. `visible` false starts it
+/// hidden (Windows, macOS).
+fn window(core: &mut Core, remote: &Remote, commands: &Receiver<Command>, visible: bool) -> anyhow::Result<Outcome> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Sounds Good")
             .with_app_id("sounds-good")
+            .with_icon(Arc::new(tray::window_icon()))
             .with_inner_size([440.0, 690.0])
             .with_min_inner_size([360.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let mut outcome = Outcome::Quit;
+    let result = eframe::run_native(
         "Sounds Good",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(settings)))),
-    )
-    .map_err(|e| anyhow!("could not open the window: {e}"))
+        Box::new(|cc| {
+            remote.attach(Some(cc.egui_ctx.clone()));
+            Ok(Box::new(App::new(core, remote, commands, &mut outcome, visible)))
+        }),
+    );
+    remote.attach(None);
+    result.map_err(|e| anyhow!("could not open the window: {e}"))?;
+    Ok(outcome)
+}
+
+/// What lives as long as the program, with or without a window.
+struct Core {
+    settings: Settings,
+    shared: Arc<Shared>,
+    engine: Engine,
+    unsaved_since: Option<Instant>,
+    save_error: Option<String>,
+    tray: Option<Tray>,
+    /// What the tray icon shows now.
+    tray_shows: Option<TrayState>,
+}
+
+impl Core {
+    fn new(settings: Settings, start: bool) -> Self {
+        let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
+        let mut engine = Engine::new(shared.clone());
+        if start {
+            engine.start(settings.clone());
+        }
+        Self {
+            settings,
+            shared,
+            engine,
+            unsaved_since: None,
+            save_error: None,
+            tray: None,
+            tray_shows: None,
+        }
+    }
+
+    fn start_tray(&mut self, remote: &Remote) {
+        if self.tray.is_none() {
+            let state = self.tray_state();
+            self.tray = Tray::start(remote.clone(), &state);
+            self.tray_shows = Some(state);
+        }
+    }
+
+    fn mark_unsaved(&mut self) {
+        self.unsaved_since = Some(Instant::now());
+    }
+
+    fn params_changed(&mut self) {
+        self.settings.params = self.settings.params.sanitized();
+        self.shared.set_params(&self.settings.params);
+        self.mark_unsaved();
+    }
+
+    fn save_now(&mut self) {
+        self.unsaved_since = None;
+        self.save_error = self.settings.save().err().map(|e| format!("{e:#}"));
+    }
+
+    /// Processing the sound, as opposed to switched off or stopped.
+    fn is_processing(&self) -> bool {
+        self.settings.params.enabled && self.engine.is_running()
+    }
+
+    fn apply(&mut self, command: Command) {
+        match command {
+            Command::Toggle if self.is_processing() => {
+                self.settings.params.enabled = false;
+                self.params_changed();
+            }
+            Command::Toggle => {
+                self.settings.params.enabled = true;
+                self.params_changed();
+                if !self.engine.is_running() {
+                    self.engine.start(self.settings.clone());
+                }
+            }
+            Command::Preset(preset) => {
+                self.settings.params.apply_preset(preset);
+                self.params_changed();
+            }
+            Command::Show | Command::Quit => {}
+        }
+        self.sync_tray();
+    }
+
+    fn tray_state(&self) -> TrayState {
+        let preset = self.settings.params.matching_preset();
+        let status = match self.shared.status() {
+            Status::Stopped => "Stopped".to_string(),
+            Status::Starting => "Starting…".to_string(),
+            Status::Error(message) => format!("{message}. Trying again…"),
+            Status::Running(_) if !self.settings.params.enabled => "Off".to_string(),
+            Status::Running(_) => format!("On: {}", preset.map_or("custom settings", |p| p.name())),
+        };
+        TrayState {
+            on: self.is_processing(),
+            preset,
+            status,
+        }
+    }
+
+    fn sync_tray(&mut self) {
+        if self.tray.is_none() {
+            return;
+        }
+        let state = self.tray_state();
+        if self.tray_shows.as_ref() != Some(&state) {
+            if let Some(tray) = self.tray.as_mut() {
+                tray.update(&state);
+            }
+            self.tray_shows = Some(state);
+        }
+    }
+
+    /// Housekeeping, with or without a window.
+    fn tick(&mut self) {
+        if self.unsaved_since.is_some_and(|t| t.elapsed() >= SAVE_DELAY) {
+            self.save_now();
+        }
+        self.sync_tray();
+    }
+
+    fn shut_down(&mut self) {
+        self.save_now();
+        self.engine.stop();
+    }
 }
 
 /// One point of the loudness graph. `None` while nothing was playing.
@@ -104,10 +304,10 @@ impl History {
     }
 }
 
-struct App {
-    settings: Settings,
-    shared: Arc<Shared>,
-    engine: Engine,
+struct App<'a> {
+    core: &'a mut Core,
+    commands: &'a Receiver<Command>,
+    outcome: &'a mut Outcome,
 
     history: History,
     last_sample: Instant,
@@ -115,50 +315,63 @@ struct App {
     last_block_change: Option<Instant>,
 
     devices: Option<Result<DeviceList, String>>,
-    unsaved_since: Option<Instant>,
-    save_error: Option<String>,
     /// When the diagnostics were last copied, to say so for a while.
     copied_at: Option<Instant>,
+    /// Whether the system starts the app at login, as last read.
+    at_login: bool,
+    login_error: Option<String>,
+
+    /// The window is hidden (Windows, macOS): nothing to draw.
+    hidden: bool,
+    /// Hide the window in the first frame (eframe shows it after that frame).
+    hide_at_start: bool,
+    /// Quit was asked for: let the window close.
+    quitting: bool,
+    /// The window closes but the program goes on (Linux).
+    closing_to_background: bool,
+    /// macOS: whether the app was in front at the last look.
+    #[cfg(target_os = "macos")]
+    was_active: bool,
 }
 
-impl App {
-    fn new(settings: Settings) -> Self {
-        let shared = Arc::new(Shared::new(&settings.params, settings.volume_db));
-        let mut engine = Engine::new(shared.clone());
-        if settings.autostart {
-            engine.start(settings.clone());
+impl<'a> App<'a> {
+    fn new(
+        core: &'a mut Core,
+        remote: &Remote,
+        commands: &'a Receiver<Command>,
+        outcome: &'a mut Outcome,
+        visible: bool,
+    ) -> Self {
+        if HIDES_WINDOW {
+            // Here the event loop runs, which the icon needs.
+            core.start_tray(remote);
         }
         Self {
-            settings,
-            shared,
-            engine,
+            core,
+            commands,
+            outcome,
             history: History::new(),
             last_sample: Instant::now(),
             last_blocks: 0,
             last_block_change: None,
             devices: None,
-            unsaved_since: None,
-            save_error: None,
             copied_at: None,
+            at_login: login::is_enabled(),
+            login_error: None,
+            hidden: false,
+            hide_at_start: !visible,
+            quitting: false,
+            closing_to_background: false,
+            #[cfg(target_os = "macos")]
+            was_active: true,
         }
-    }
-
-    fn params_changed(&mut self) {
-        self.settings.params = self.settings.params.sanitized();
-        self.shared.set_params(&self.settings.params);
-        self.unsaved_since = Some(Instant::now());
     }
 
     fn route_changed(&mut self) {
-        self.unsaved_since = Some(Instant::now());
-        if self.engine.is_running() {
-            self.engine.start(self.settings.clone());
+        self.core.mark_unsaved();
+        if self.core.engine.is_running() {
+            self.core.engine.start(self.core.settings.clone());
         }
-    }
-
-    fn save_now(&mut self) {
-        self.unsaved_since = None;
-        self.save_error = self.settings.save().err().map(|e| format!("{e:#}"));
     }
 
     fn audio_is_flowing(&self) -> bool {
@@ -167,25 +380,22 @@ impl App {
 
     /// Housekeeping done once per frame.
     fn tick(&mut self) {
-        let blocks = self.shared.blocks.load(Relaxed);
+        let blocks = self.core.shared.blocks.load(Relaxed);
         if blocks != self.last_blocks {
             self.last_blocks = blocks;
             self.last_block_change = Some(Instant::now());
         }
         if self.last_sample.elapsed() >= SAMPLE_INTERVAL {
             self.last_sample = Instant::now();
-            let m = self.shared.meters();
+            let m = self.core.shared.meters();
             let sample =
                 (self.audio_is_flowing() && m.input_lufs > GRAPH_MIN - 20.0).then_some((m.input_lufs, m.output_lufs));
             self.history.push(sample);
         }
-        if self.unsaved_since.is_some_and(|t| t.elapsed() >= SAVE_DELAY) {
-            self.save_now();
-        }
     }
 
     fn devices(&mut self) -> &Result<DeviceList, String> {
-        let route = self.settings.route;
+        let route = self.core.settings.route;
         self.devices
             .get_or_insert_with(|| backend::list_devices(route).map_err(|e| format!("{e:#}")))
     }
@@ -194,19 +404,19 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Sounds Good").size(24.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut on = self.settings.params.enabled;
+                let mut on = self.core.settings.params.enabled;
                 if toggle(ui, &mut on)
                     .on_hover_text("Switch the processing on or off")
                     .changed()
                 {
-                    self.settings.params.enabled = on;
-                    self.params_changed();
+                    self.core.settings.params.enabled = on;
+                    self.core.params_changed();
                 }
                 ui.label(if on { "On" } else { "Off" });
             });
         });
 
-        let status = self.shared.status();
+        let status = self.core.shared.status();
         let (color, text) = match &status {
             Status::Running(route) if self.audio_is_flowing() => (OK_COLOR, route.clone()),
             Status::Running(route) => (INPUT_COLOR, format!("{route} · nothing playing")),
@@ -220,14 +430,14 @@ impl App {
             ui.label(text);
         });
         if matches!(status, Status::Running(_)) {
-            let rate = self.shared.sample_rate.load(Relaxed);
-            let dropouts = self.shared.dropouts.load(Relaxed);
+            let rate = self.core.shared.sample_rate.load(Relaxed);
+            let dropouts = self.core.shared.dropouts.load(Relaxed);
             let mut facts = Vec::new();
             if rate > 0 {
                 facts.push(format!("{:.1} kHz", rate as f32 / 1000.0));
             }
             if self.audio_is_flowing() {
-                facts.push(format!("adds {} delay", self.shared.delay_text()));
+                facts.push(format!("adds {} delay", self.core.shared.delay_text()));
             }
             if dropouts > 0 {
                 facts.push(format!("{dropouts} dropouts"));
@@ -239,7 +449,7 @@ impl App {
     }
 
     fn presets(&mut self, ui: &mut egui::Ui) {
-        let current = self.settings.params.matching_preset();
+        let current = self.core.settings.params.matching_preset();
         ui.columns(Preset::ALL.len(), |columns| {
             for (column, preset) in columns.iter_mut().zip(Preset::ALL) {
                 let selected = current == Some(preset);
@@ -252,8 +462,8 @@ impl App {
                     .inner
                     .on_hover_text(preset.description());
                 if response.clicked() {
-                    self.settings.params.apply_preset(preset);
-                    self.params_changed();
+                    self.core.settings.params.apply_preset(preset);
+                    self.core.params_changed();
                 }
             }
         });
@@ -292,7 +502,7 @@ impl App {
             );
         }
         // The level the leveler steers towards.
-        let target = self.settings.params.target_lufs;
+        let target = self.core.settings.params.target_lufs;
         painter.hline(
             rect.x_range(),
             y_of(target),
@@ -321,7 +531,7 @@ impl App {
 
     fn gain_meters(&self, ui: &mut egui::Ui) {
         let m = if self.audio_is_flowing() {
-            self.shared.meters()
+            self.core.shared.meters()
         } else {
             Meters::default()
         };
@@ -355,7 +565,7 @@ impl App {
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Volume");
-                let mut volume = self.settings.volume_db;
+                let mut volume = self.core.settings.volume_db;
                 if ui
                     .add(
                         egui::Slider::new(&mut volume, -40.0..=0.0)
@@ -364,15 +574,15 @@ impl App {
                     )
                     .changed()
                 {
-                    self.settings.volume_db = volume;
-                    self.shared.set_volume_db(volume);
-                    self.unsaved_since = Some(Instant::now());
+                    self.core.settings.volume_db = volume;
+                    self.core.shared.set_volume_db(volume);
+                    self.core.mark_unsaved();
                 }
                 ui.end_row();
 
                 ui.label("Loudness")
                     .on_hover_text("The level everything is brought towards. Raise it if things are too quiet overall");
-                let mut target = self.settings.params.target_lufs;
+                let mut target = self.core.settings.params.target_lufs;
                 if ui
                     .add(
                         egui::Slider::new(&mut target, -32.0..=-10.0)
@@ -381,8 +591,8 @@ impl App {
                     )
                     .changed()
                 {
-                    self.settings.params.target_lufs = target;
-                    self.params_changed();
+                    self.core.settings.params.target_lufs = target;
+                    self.core.params_changed();
                 }
                 ui.end_row();
             });
@@ -411,7 +621,7 @@ impl App {
             changed
         }
 
-        let mut p = self.settings.params;
+        let mut p = self.core.settings.params;
         let mut changed = false;
         ui.spacing_mut().slider_width = (ui.available_width() - 250.0).max(100.0);
         egui::Grid::new("advanced")
@@ -554,14 +764,14 @@ impl App {
                 );
             });
         if changed {
-            self.settings.params = p;
-            self.params_changed();
+            self.core.settings.params = p;
+            self.core.params_changed();
         }
     }
 
     fn routing(&mut self, ui: &mut egui::Ui) {
         let mut start = false;
-        let before = self.settings.clone();
+        let before = self.core.settings.clone();
 
         egui::Grid::new("routing")
             .num_columns(2)
@@ -575,16 +785,16 @@ impl App {
                     other => other.label().to_string(),
                 };
                 egui::ComboBox::from_id_salt("route")
-                    .selected_text(label(self.settings.route))
+                    .selected_text(label(self.core.settings.route))
                     .width(230.0)
                     .show_ui(ui, |ui| {
                         for route in routes {
-                            ui.selectable_value(&mut self.settings.route, route, label(route));
+                            ui.selectable_value(&mut self.core.settings.route, route, label(route));
                         }
                     });
                 ui.end_row();
 
-                let concrete = backend::resolve(self.settings.route);
+                let concrete = backend::resolve(self.core.settings.route);
                 let (outputs, captures, error) = match self.devices() {
                     Ok(list) => (list.outputs.clone(), list.captures.clone(), None),
                     Err(e) => (Vec::new(), Vec::new(), Some(e.clone())),
@@ -592,11 +802,11 @@ impl App {
 
                 if concrete == Route::Devices {
                     ui.label("Capture from");
-                    device_picker(ui, "capture", &mut self.settings.capture_device, &captures);
+                    device_picker(ui, "capture", &mut self.core.settings.capture_device, &captures);
                     ui.end_row();
                 }
                 ui.label("Play on");
-                device_picker(ui, "output", &mut self.settings.output_device, &outputs);
+                device_picker(ui, "output", &mut self.core.settings.output_device, &outputs);
                 ui.end_row();
 
                 if let Some(error) = error {
@@ -608,7 +818,7 @@ impl App {
                 if concrete == Route::PipeWire {
                     ui.label("");
                     ui.checkbox(
-                        &mut self.settings.make_default,
+                        &mut self.core.settings.make_default,
                         "Make it the default output while running",
                     );
                     ui.end_row();
@@ -619,7 +829,7 @@ impl App {
                          lower it for less delay",
                     );
                     ui.add(
-                        egui::Slider::new(&mut self.settings.safety_ms, 0.0..=40.0)
+                        egui::Slider::new(&mut self.core.settings.safety_ms, 0.0..=40.0)
                             .suffix(" ms")
                             .fixed_decimals(0),
                     );
@@ -631,27 +841,18 @@ impl App {
                     if ui.button("Refresh devices").clicked() {
                         self.devices = None;
                     }
-                    if self.engine.is_running() {
+                    if self.core.engine.is_running() {
                         if ui.button("Stop").clicked() {
-                            self.engine.stop();
+                            self.core.engine.stop();
                         }
                     } else if ui.button("Start").clicked() {
                         start = true;
                     }
                 });
                 ui.end_row();
-
-                ui.label("");
-                if ui
-                    .checkbox(&mut self.settings.autostart, "Start when the app opens")
-                    .changed()
-                {
-                    self.unsaved_since = Some(Instant::now());
-                }
-                ui.end_row();
             });
 
-        if backend::resolve(self.settings.route) == Route::Devices {
+        if backend::resolve(self.core.settings.route) == Route::Devices {
             ui.add_space(4.0);
             ui.weak(
                 "Send your system's sound to a virtual or unused output device, pick that under \
@@ -659,27 +860,27 @@ impl App {
             );
         }
 
-        if self.settings.route != before.route {
+        if self.core.settings.route != before.route {
             // Device ids belong to a route.
             self.devices = None;
-            self.settings.capture_device = None;
-            self.settings.output_device = None;
+            self.core.settings.capture_device = None;
+            self.core.settings.output_device = None;
         }
-        let routing_changed = self.settings.route != before.route
-            || self.settings.capture_device != before.capture_device
-            || self.settings.output_device != before.output_device
-            || self.settings.make_default != before.make_default
-            || self.settings.safety_ms != before.safety_ms;
+        let routing_changed = self.core.settings.route != before.route
+            || self.core.settings.capture_device != before.capture_device
+            || self.core.settings.output_device != before.output_device
+            || self.core.settings.make_default != before.make_default
+            || self.core.settings.safety_ms != before.safety_ms;
         if routing_changed {
             self.route_changed();
         }
         if start {
-            self.engine.start(self.settings.clone());
+            self.core.engine.start(self.core.settings.clone());
         }
     }
 }
 
-impl App {
+impl App<'_> {
     fn help(&mut self, ui: &mut egui::Ui) {
         let repository = env!("CARGO_PKG_REPOSITORY");
         ui.horizontal_wrapped(|ui| {
@@ -688,7 +889,7 @@ impl App {
                 .on_hover_text("Puts a report of the system, the route, the devices, the settings and the recent log on the clipboard")
                 .clicked()
             {
-                let report = diagnostics::report(&self.settings, Some(&self.shared));
+                let report = diagnostics::report(&self.core.settings, Some(&self.core.shared));
                 ui.ctx().copy_text(report);
                 self.copied_at = Some(Instant::now());
             }
@@ -715,10 +916,138 @@ impl App {
     }
 }
 
-impl eframe::App for App {
+impl App<'_> {
+    fn startup(&mut self, ui: &mut egui::Ui) {
+        let settings = &mut self.core.settings;
+        let mut changed = ui
+            .checkbox(&mut settings.autostart, "Start processing when the app opens")
+            .changed();
+        changed |= ui
+            .checkbox(&mut settings.keep_running, "Keep processing when the window is closed")
+            .on_hover_text(self.core.reopen_hint())
+            .changed();
+        if changed {
+            self.core.mark_unsaved();
+        }
+        if login::SUPPORTED {
+            let mut at_login = self.at_login;
+            if ui
+                .checkbox(&mut at_login, "Start at login, in the background")
+                .on_hover_text("Processing starts when you log in; the window stays closed until you open it")
+                .changed()
+            {
+                self.login_error = login::set(at_login).err().map(|e| format!("{e:#}"));
+                self.at_login = login::is_enabled();
+            }
+            if let Some(error) = &self.login_error {
+                ui.colored_label(ERROR_COLOR, error);
+            }
+        }
+        if self.core.settings.keep_running {
+            ui.weak(self.core.reopen_hint());
+        }
+        ui.add_space(4.0);
+        if ui.button("Quit Sounds Good").clicked() {
+            self.quit(ui.ctx());
+        }
+    }
+
+    fn show(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        background::app::unhide();
+        if self.hidden {
+            self.hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.hidden = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        #[cfg(target_os = "macos")]
+        {
+            background::app::hide();
+            // Still counts as in front until macOS has moved on.
+            self.was_active = true;
+        }
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        *self.outcome = Outcome::Quit;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn close_requested(&mut self, ctx: &egui::Context) {
+        if self.quitting {
+            return;
+        }
+        if !self.core.settings.keep_running {
+            *self.outcome = Outcome::Quit;
+        } else if HIDES_WINDOW {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide(ctx);
+            self.core.save_now();
+        } else {
+            *self.outcome = Outcome::Background;
+            self.closing_to_background = true;
+        }
+    }
+}
+
+impl Core {
+    /// Where the window can be found again once closed.
+    fn reopen_hint(&self) -> &'static str {
+        let tray = self.tray.as_ref().is_some_and(|t| t.is_shown());
+        match (cfg!(target_os = "macos"), cfg!(windows), tray) {
+            (true, _, _) => "Closed, it stays in the menu bar and the Dock.",
+            (_, true, true) => "Closed, it stays in the notification area by the clock (perhaps behind the ^ arrow).",
+            (_, _, true) => "Closed, it stays as an icon in the panel; click it to open the window again.",
+            _ => "Your desktop shows no icons for apps in its panel: to get the window back, open Sounds Good again.",
+        }
+    }
+}
+
+impl eframe::App for App<'_> {
+    /// Runs every frame, and also while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.hide_at_start) {
+            self.hide(ctx);
+        }
+        while let Ok(command) = self.commands.try_recv() {
+            match command {
+                Command::Show => self.show(ctx),
+                Command::Quit => self.quit(ctx),
+                other => self.core.apply(other),
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.close_requested(ctx);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Brought to the front while hidden: its Dock icon was clicked,
+            // or it was opened again.
+            let active = background::app::is_active();
+            if self.hidden && active && !self.was_active {
+                self.show(ctx);
+            }
+            self.was_active = active;
+        }
+        self.core.tick();
+        ctx.request_repaint_after(if self.hidden { HIDDEN_INTERVAL } else { SAMPLE_INTERVAL });
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.hidden {
+            return;
+        }
         self.tick();
-        ui.ctx().request_repaint_after(SAMPLE_INTERVAL);
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -736,18 +1065,32 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 egui::CollapsingHeader::new("Fine tuning").show(ui, |ui| self.advanced(ui));
                 egui::CollapsingHeader::new("Devices and routing").show(ui, |ui| self.routing(ui));
+                egui::CollapsingHeader::new("Startup and background").show(ui, |ui| self.startup(ui));
                 egui::CollapsingHeader::new("Help").show(ui, |ui| self.help(ui));
-                if let Some(error) = &self.save_error {
+                if let Some(error) = &self.core.save_error {
                     ui.add_space(6.0);
                     ui.colored_label(ERROR_COLOR, format!("Could not save settings: {error}"));
+                }
+                if self.core.settings.keep_running {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("Closing this window keeps the sound processed.");
+                        if ui.small_button("Quit").clicked() {
+                            self.quit(ui.ctx());
+                        }
+                    });
                 }
             });
         });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_now();
-        self.engine.stop();
+        self.core.save_now();
+        // Also reached when macOS ends the program from its app menu, with
+        // nothing run after it.
+        if !self.closing_to_background {
+            self.core.engine.stop();
+        }
     }
 }
 
