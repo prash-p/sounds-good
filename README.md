@@ -234,6 +234,10 @@ Good to know:
 - **Exclusive mode.** A program that takes a device for itself (some music players' "WASAPI
   exclusive" or ASIO output) bypasses Windows' audio engine with all its effects, this one
   included.
+- **Calls and raw sound.** Sounds Good processes the mix of ordinary playback. Some drivers give
+  calls, or sound that is to stay unprocessed ("raw"), a separate path through the audio engine;
+  on those devices, programs that ask for it (some voice-chat apps, some audio tools) pass by
+  Sounds Good.
 - **One setting for everyone.** The processing follows the last Sounds Good window started on the
   computer, whoever started it.
 - **Windows on ARM.** The download is built for Intel and AMD processors, and the audio engine of
