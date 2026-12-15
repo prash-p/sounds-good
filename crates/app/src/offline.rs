@@ -70,17 +70,21 @@ pub fn write_wav(path: &Path, audio: &Audio) -> anyhow::Result<()> {
 
 /// Runs the processor over a whole recording. The output is aligned with
 /// the input (the look-ahead delay is removed) and has the same length.
-pub fn process(audio: &Audio, params: &Params) -> Vec<f32> {
+/// Also returns the share of the time speech was heard.
+pub fn process(audio: &Audio, params: &Params) -> (Vec<f32>, f64) {
     let mut processor = Processor::new(audio.sample_rate as f32, audio.channels);
     processor.set_params(params);
     let delay = processor.latency_frames() * audio.channels;
     let mut out = audio.samples.clone();
     out.resize(audio.samples.len() + delay, 0.0);
+    let (mut blocks, mut speech) = (0usize, 0usize);
     for block in out.chunks_mut(512 * audio.channels) {
         processor.process(block);
+        blocks += 1;
+        speech += processor.meters().speech as usize;
     }
     out.drain(..delay);
-    out
+    (out, speech as f64 / blocks.max(1) as f64)
 }
 
 pub struct Outcome {
@@ -89,13 +93,15 @@ pub struct Outcome {
     pub seconds: f64,
     /// How many times faster than real time the processing ran.
     pub speed: f64,
+    /// Share of the time someone was speaking, 0–1.
+    pub speech_share: f64,
 }
 
 pub fn process_file(input: &Path, output: &Path, params: &Params) -> anyhow::Result<Outcome> {
     let mut audio = read_wav(input)?;
     let before = analyze(&audio.samples, audio.channels, audio.sample_rate as f32);
     let started = std::time::Instant::now();
-    let processed = process(&audio, params);
+    let (processed, speech_share) = process(&audio, params);
     let elapsed = started.elapsed().as_secs_f64();
     let after = analyze(&processed, audio.channels, audio.sample_rate as f32);
     let seconds = audio.samples.len() as f64 / audio.channels as f64 / audio.sample_rate as f64;
@@ -106,6 +112,7 @@ pub fn process_file(input: &Path, output: &Path, params: &Params) -> anyhow::Res
         after,
         seconds,
         speed: seconds / elapsed.max(1e-9),
+        speech_share,
     })
 }
 
@@ -190,7 +197,8 @@ mod tests {
             sample_rate: 48_000,
             spec,
         };
-        let out = process(&audio, &Params::default());
+        let (out, speech) = process(&audio, &Params::default());
+        assert_eq!(speech, 0.0);
         assert_eq!(out.len(), 4800);
         let loudest = out
             .iter()

@@ -540,6 +540,17 @@ impl<'a> App<'a> {
             .num_columns(3)
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
+                let dialogue = if m.speech {
+                    RichText::new("Dialogue").color(OK_COLOR)
+                } else {
+                    RichText::new("Dialogue")
+                };
+                ui.label(dialogue)
+                    .on_hover_text("Lights up while someone speaks. The bar shows how much the speech range is raised");
+                boost_bar(ui, width, m.dialogue_boost_db, 12.0);
+                ui.monospace(format!("{:+5.1} dB", m.dialogue_boost_db));
+                ui.end_row();
+
                 ui.label("Leveler")
                     .on_hover_text("Slow volume riding: lifts quiet scenes, lowers loud ones");
                 centered_bar(ui, width, m.leveler_gain_db, 24.0);
@@ -628,6 +639,41 @@ impl<'a> App<'a> {
             .num_columns(2)
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
+                changed |= row(
+                    ui,
+                    &mut p.dialogue_boost_db,
+                    Row {
+                        label: "Dialogue boost",
+                        hint: "While someone speaks, raises the speech range in the centre of the sound \
+                               (or the centre channel) and lowers the rest a little. 0 switches it off",
+                        range: 0.0..=12.0,
+                        suffix: " dB",
+                        decimals: 1,
+                        log: false,
+                    },
+                );
+                ui.label("Follow the dialogue").on_hover_text(
+                    "Keeps dialogue at the loudness setting and does not turn up the quiet music, \
+                     ambience and room tone between lines",
+                );
+                changed |= ui.checkbox(&mut p.speech_leveling, "").changed();
+                ui.end_row();
+                ui.add_enabled_ui(p.speech_leveling, |ui| {
+                    ui.label("Effects above dialogue").on_hover_text(
+                        "How far above the loudness setting loud music and effects between lines are \
+                         brought to. 0 brings them to the level of the dialogue",
+                    );
+                });
+                changed |= ui
+                    .add_enabled(
+                        p.speech_leveling,
+                        egui::Slider::new(&mut p.effects_headroom_db, 0.0..=12.0)
+                            .suffix(" dB")
+                            .fixed_decimals(0),
+                    )
+                    .changed();
+                ui.end_row();
+
                 let mut amount = p.leveler_amount * 100.0;
                 changed |= row(
                     ui,
@@ -672,7 +718,7 @@ impl<'a> App<'a> {
                     Row {
                         label: "Turn down in",
                         hint: "How quickly a loud scene is turned down",
-                        range: 0.05..=2.0,
+                        range: 0.05..=5.0,
                         suffix: " s",
                         decimals: 2,
                         log: true,
@@ -684,7 +730,7 @@ impl<'a> App<'a> {
                     Row {
                         label: "Turn up in",
                         hint: "How quickly a quiet scene is turned up",
-                        range: 0.2..=10.0,
+                        range: 0.2..=20.0,
                         suffix: " s",
                         decimals: 1,
                         log: true,
@@ -696,7 +742,7 @@ impl<'a> App<'a> {
                     Row {
                         label: "Wait before turning up",
                         hint: "Bridges the gaps between words",
-                        range: 0.0..=2.0,
+                        range: 0.0..=5.0,
                         suffix: " s",
                         decimals: 2,
                         log: false,
@@ -1188,6 +1234,20 @@ fn centered_bar(ui: &mut egui::Ui, width: f32, value_db: f32, range_db: f32) {
     );
     ui.painter()
         .vline(centre, rect.y_range(), Stroke::new(1.0, ui.visuals().weak_text_color()));
+}
+
+/// Bar that grows from the left with a boost.
+fn boost_bar(ui: &mut egui::Ui, width: f32, value_db: f32, range_db: f32) {
+    let rect = bar_background(ui, width);
+    let t = (value_db / range_db).clamp(0.0, 1.0);
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            rect.left_top(),
+            Pos2::new(rect.left() + t * rect.width(), rect.bottom()),
+        ),
+        2.0,
+        BOOST_COLOR,
+    );
 }
 
 /// Bar that grows from the right as gain is taken away.

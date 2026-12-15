@@ -8,8 +8,8 @@ use crate::{db_to_lin, smoothing_coef, Params};
 /// it keeps the logarithm out of the per-sample loop.
 const CONTROL_PERIOD: usize = 32;
 
-/// Length of the sliding window of the level detector that drives the gain,
-/// seconds.
+/// Shortest length of the sliding window of the level detector that drives
+/// the gain, seconds.
 ///
 /// The window is rectangular rather than the usual exponential average on
 /// purpose. An exponential average takes over a second to fall from a loud
@@ -18,6 +18,13 @@ const CONTROL_PERIOD: usize = 32;
 /// finite window forgets completely after its length, well within the hold
 /// time.
 const DETECTOR_TIME_S: f32 = 0.1;
+
+/// Longest detector window, seconds. A slow leveler gets a longer window
+/// (a quarter of its attack time): turning down whenever a 100 ms stretch
+/// is loud would, over seconds, settle on the loudest moments rather than
+/// on the level of the programme, and a slow leveler has the time to look
+/// at more of it.
+const MAX_DETECTOR_TIME_S: f32 = 0.75;
 
 /// Integration time of the level shown on meters, seconds (EBU "momentary").
 const METER_TIME_S: f32 = 0.4;
@@ -28,6 +35,21 @@ const HYSTERESIS_DB: f32 = 1.0;
 
 /// Keeps the power estimates out of the denormal range during silence.
 const POWER_FLOOR: f64 = 1e-18;
+
+/// How long after the last words the gain the dialogue had still steers
+/// the leveler, seconds. A film cuts back to dialogue well within this; a
+/// concert, a playlist or a game without talking does not, and is then
+/// levelled on its own terms.
+const DIALOGUE_MEMORY_S: f32 = 30.0;
+
+/// Speech heard (in all, within the memory) before the gain it had is
+/// trusted to steer the leveler, seconds. A stray detection, or the first
+/// words before the leveler has settled, do not count as a dialogue level.
+const MIN_DIALOGUE_S: f32 = 2.0;
+
+/// Time over which the dialogue gain is averaged while speech lasts,
+/// seconds.
+const DIALOGUE_AVERAGE_S: f32 = 1.0;
 
 /// Automatic gain rider.
 ///
@@ -40,6 +62,13 @@ const POWER_FLOOR: f64 = 1e-18;
 ///   gaps between words do not pump the background up;
 /// * **release** – then it rises slowly;
 /// * **gate** – below the gate level nothing moves, so silence is not boosted.
+///
+/// With speech leveling ([`Params::speech_leveling`]) the leveler is told
+/// whether someone is speaking ([`Leveler::set_speech`]). Dialogue is
+/// levelled as above. Between lines the gain never rises above what the
+/// dialogue had, so quiet music, ambience and room tone are not pumped up;
+/// loud music and effects are levelled towards
+/// [`Params::effects_headroom_db`] above the target.
 #[derive(Clone, Debug)]
 pub struct Leveler {
     kw: KWeighting,
@@ -48,6 +77,8 @@ pub struct Leveler {
 
     /// K-weighted energy of each of the last control periods.
     window: Vec<f64>,
+    /// Entries of `window` in use.
+    window_len: usize,
     window_pos: usize,
     window_sum: f64,
     period_energy: f64,
@@ -69,18 +100,29 @@ pub struct Leveler {
     attack_coef: f32,
     release_coef: f32,
     hold_ticks: u32,
+
+    steering: bool,
+    headroom_db: f32,
+    speaking: bool,
+    since_speech_s: f32,
+    /// The gain dialogue has had, averaged over the time it was heard.
+    dialogue_gain_db: f32,
+    /// Seconds of speech heard since the memory of dialogue last ran out.
+    dialogue_s: f32,
+    dialogue_coef: f32,
 }
 
 impl Leveler {
     /// Creates a leveler with default settings.
     pub fn new(sample_rate: f32, channels: usize) -> Self {
         let control_rate = sample_rate / CONTROL_PERIOD as f32;
-        let window_len = ((DETECTOR_TIME_S * control_rate).round() as usize).max(1);
+        let window_len = ((MAX_DETECTOR_TIME_S * control_rate).round() as usize).max(1);
         let mut l = Self {
             kw: KWeighting::new(sample_rate, channels),
             channels: channels.max(1),
             control_rate,
             window: vec![0.0; window_len],
+            window_len: 1,
             window_pos: 0,
             window_sum: 0.0,
             period_energy: 0.0,
@@ -100,6 +142,13 @@ impl Leveler {
             attack_coef: 1.0,
             release_coef: 1.0,
             hold_ticks: 0,
+            steering: false,
+            headroom_db: 0.0,
+            speaking: false,
+            since_speech_s: f32::INFINITY,
+            dialogue_gain_db: 0.0,
+            dialogue_s: 0.0,
+            dialogue_coef: smoothing_coef(DIALOGUE_AVERAGE_S, control_rate),
         };
         l.set_params(&Params::default());
         l
@@ -116,6 +165,46 @@ impl Leveler {
         self.release_coef = smoothing_coef(p.leveler_release_s, self.control_rate);
         self.hold_ticks = (p.leveler_hold_s * self.control_rate).round() as u32;
         self.hold_left = self.hold_left.min(self.hold_ticks);
+        self.steering = p.speech_leveling;
+        self.headroom_db = p.effects_headroom_db;
+        let seconds = (p.leveler_attack_s / 4.0).clamp(DETECTOR_TIME_S, MAX_DETECTOR_TIME_S);
+        let len = ((seconds * self.control_rate).round() as usize).clamp(1, self.window.len());
+        if len != self.window_len {
+            // Start the new window full of the current average level, so
+            // the gain does not jump.
+            let average = self.window_sum / self.window_len as f64;
+            self.window[..len].fill(average.max(0.0));
+            self.window_len = len;
+            self.window_pos = 0;
+            self.window_sum = average.max(0.0) * len as f64;
+        }
+    }
+
+    /// Tells the leveler whether someone is speaking, and if not, for how
+    /// many seconds nobody has (infinity: never). Call before each block.
+    pub fn set_speech(&mut self, speaking: bool, since_s: f32) {
+        self.speaking = speaking;
+        self.since_speech_s = if speaking { 0.0 } else { since_s };
+    }
+
+    /// The gain the level asks for, in dB.
+    fn desired_gain(&self, level: f32) -> f32 {
+        let leveled = self.amount * (self.target_lufs - level);
+        let following_dialogue = self.steering
+            && !self.speaking
+            && self.since_speech_s < DIALOGUE_MEMORY_S
+            && self.dialogue_s >= MIN_DIALOGUE_S;
+        let desired = if following_dialogue {
+            // Between lines: never more gain than the dialogue had, so quiet
+            // music, ambience and room tone are not pumped up. Loud music and
+            // effects are levelled as usual, but towards the headroom above
+            // the target, which keeps a little of their weight.
+            let towards_headroom = self.amount * (self.target_lufs + self.headroom_db - level);
+            self.dialogue_gain_db.min(towards_headroom)
+        } else {
+            leveled
+        };
+        desired.clamp(-self.max_cut_db, self.max_boost_db)
     }
 
     /// Applies the gain to an interleaved block in place.
@@ -146,17 +235,17 @@ impl Leveler {
         self.window[self.window_pos] = self.period_energy;
         self.period_energy = 0.0;
         self.window_pos += 1;
-        if self.window_pos == self.window.len() {
+        if self.window_pos == self.window_len {
             self.window_pos = 0;
             // Recompute from scratch once per lap so that rounding errors of
             // the running sum cannot accumulate.
-            self.window_sum = self.window.iter().sum();
+            self.window_sum = self.window[..self.window_len].iter().sum();
         }
-        self.det_power = self.window_sum.max(0.0) / (self.window.len() * CONTROL_PERIOD) as f64;
+        self.det_power = self.window_sum.max(0.0) / (self.window_len * CONTROL_PERIOD) as f64;
 
         let level = power_to_lufs(self.det_power) as f32;
         if level >= self.gate_lufs {
-            let desired = (self.amount * (self.target_lufs - level)).clamp(-self.max_cut_db, self.max_boost_db);
+            let desired = self.desired_gain(level);
             if desired < self.gain_db {
                 self.gain_db += (desired - self.gain_db) * self.attack_coef;
                 self.hold_left = self.hold_ticks;
@@ -171,6 +260,16 @@ impl Leveler {
         // Below the gate: freeze. The limits still apply, so a change of
         // settings takes effect even during silence.
         self.gain_db = self.gain_db.clamp(-self.max_cut_db, self.max_boost_db);
+        if self.speaking {
+            if self.dialogue_s == 0.0 {
+                self.dialogue_gain_db = self.gain_db;
+            } else {
+                self.dialogue_gain_db += (self.gain_db - self.dialogue_gain_db) * self.dialogue_coef;
+            }
+            self.dialogue_s += 1.0 / self.control_rate;
+        } else if self.since_speech_s >= DIALOGUE_MEMORY_S {
+            self.dialogue_s = 0.0;
+        }
 
         let target = db_to_lin(self.gain_db);
         self.gain_step = (target - self.gain_lin) / CONTROL_PERIOD as f32;
@@ -200,6 +299,10 @@ impl Leveler {
         self.gain_step = 0.0;
         self.until_control = 0;
         self.hold_left = 0;
+        self.speaking = false;
+        self.since_speech_s = f32::INFINITY;
+        self.dialogue_gain_db = 0.0;
+        self.dialogue_s = 0.0;
     }
 }
 
@@ -335,6 +438,98 @@ mod tests {
             hi = hi.max(l.gain_db());
         }
         assert!(hi - lo < 1.5, "gain moved {} dB across word gaps", hi - lo);
+    }
+
+    /// Plays `seconds` of a sine at `amp` with the speech state given.
+    fn run_as(l: &mut Leveler, amp: f32, seconds: f32, speaking: bool, since: f32) {
+        let mut s = sine(997.0, amp, SR, (SR * seconds) as usize, 2);
+        for (i, block) in s.chunks_mut(2 * 480).enumerate() {
+            let since = if speaking { 0.0 } else { since + i as f32 * 0.01 };
+            l.set_speech(speaking, since);
+            l.process(block);
+        }
+    }
+
+    #[test]
+    fn music_between_lines_keeps_the_dialogue_gain() {
+        let mut l = Leveler::new(SR, 2);
+        l.set_params(&Params::preset(Preset::Movie));
+        // Quiet dialogue at about -35 LUFS gets 0.8 x 15 = 12 dB (less the
+        // 1 dB within which the gain stops rising).
+        run_as(&mut l, 0.018, 10.0, true, 0.0);
+        let dialogue = l.gain_db();
+        assert!((10.5..12.5).contains(&dialogue), "{dialogue}");
+        // Quieter music after it is not pumped up towards the target…
+        run_as(&mut l, 0.006, 10.0, false, 0.0);
+        assert!((l.gain_db() - dialogue).abs() < 0.5, "{} vs {dialogue}", l.gain_db());
+        // …which it is without speech leveling.
+        let mut plain = Leveler::new(SR, 2);
+        plain.set_params(&Params {
+            speech_leveling: false,
+            ..Params::preset(Preset::Movie)
+        });
+        run_as(&mut plain, 0.018, 10.0, true, 0.0);
+        run_as(&mut plain, 0.006, 10.0, false, 0.0);
+        assert!(plain.gain_db() > dialogue + 5.0, "{}", plain.gain_db());
+    }
+
+    #[test]
+    fn loud_effects_are_levelled_towards_the_headroom() {
+        let p = Params {
+            effects_headroom_db: 6.0,
+            ..Params::preset(Preset::Movie)
+        };
+        // Dialogue right at the target (no gain), then an effect 18 dB
+        // louder: 12 dB above the headroom, of which the leveler takes away
+        // `amount`.
+        let mut l = Leveler::new(SR, 2);
+        l.set_params(&p);
+        run_as(&mut l, 0.1, 6.0, true, 0.0);
+        assert!(l.gain_db().abs() < 1.0, "{}", l.gain_db());
+        run_as(&mut l, 0.8, 6.0, false, 0.0);
+        let want = -(18.0 - p.effects_headroom_db) * p.leveler_amount;
+        assert!((l.gain_db() - want).abs() < 1.0, "{} vs {want}", l.gain_db());
+        // An effect within the headroom is left alone.
+        let mut l = Leveler::new(SR, 2);
+        l.set_params(&p);
+        run_as(&mut l, 0.1, 6.0, true, 0.0);
+        run_as(&mut l, 0.18, 6.0, false, 0.0);
+        assert!(l.gain_db().abs() < 1.0, "{}", l.gain_db());
+        // After quiet, boosted dialogue a loud effect is cut as it would be
+        // without speech leveling, apart from the headroom: the boost the
+        // dialogue needed does not carry over to it.
+        let mut l = Leveler::new(SR, 2);
+        l.set_params(&p);
+        run_as(&mut l, 0.018, 10.0, true, 0.0);
+        assert!(l.gain_db() > 10.0);
+        run_as(&mut l, 0.8, 6.0, false, 0.0);
+        assert!((l.gain_db() - want).abs() < 1.0, "{} vs {want}", l.gain_db());
+    }
+
+    #[test]
+    fn a_moment_of_speech_does_not_steer() {
+        // Half a second of "speech" at the start, before the leveler has
+        // settled, then quiet material: levelled as usual.
+        let mut l = Leveler::new(SR, 2);
+        l.set_params(&Params::preset(Preset::Movie));
+        run_as(&mut l, 0.006, 0.5, true, 0.0);
+        run_as(&mut l, 0.006, 15.0, false, 0.0);
+        assert!(l.gain_db() > 18.0 * 0.8 - 1.5, "{}", l.gain_db());
+    }
+
+    #[test]
+    fn long_without_speech_is_levelled_as_usual() {
+        let mut l = Leveler::new(SR, 2);
+        l.set_params(&Params::preset(Preset::Movie));
+        run_as(&mut l, 0.018, 10.0, true, 0.0);
+        // Music for minutes after the last words: levelled to the target.
+        run_as(&mut l, 0.006, 10.0, false, DIALOGUE_MEMORY_S + 1.0);
+        assert!(l.gain_db() > 18.0 * 0.8 - 1.0, "{}", l.gain_db());
+        // Never any speech at all: likewise.
+        let mut l = Leveler::new(SR, 2);
+        l.set_params(&Params::preset(Preset::Movie));
+        run_as(&mut l, 0.006, 15.0, false, f32::INFINITY);
+        assert!(l.gain_db() > 18.0 * 0.8 - 1.0, "{}", l.gain_db());
     }
 
     #[test]

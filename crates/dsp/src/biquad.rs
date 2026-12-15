@@ -86,9 +86,45 @@ pub(crate) fn k_weighting(sample_rate: f64) -> [Coefs; 2] {
     [shelf, highpass]
 }
 
+/// Band-pass with 0 dB gain at its centre `f0` (Audio EQ Cookbook).
+/// Adding a multiple `g` of its output to the input makes a peaking
+/// equaliser of gain `1 + g` at `f0`.
+pub(crate) fn band_pass(sample_rate: f64, f0: f64, q: f64) -> Coefs {
+    let w0 = 2.0 * std::f64::consts::PI * f0.min(0.45 * sample_rate) / sample_rate;
+    let alpha = w0.sin() / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    Coefs {
+        b0: alpha / a0,
+        b1: 0.0,
+        b2: -alpha / a0,
+        a1: -2.0 * w0.cos() / a0,
+        a2: (1.0 - alpha) / a0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn band_pass_passes_its_centre_only() {
+        let rate = 48_000.0;
+        let c = band_pass(rate, 2000.0, 0.7);
+        let gain = |f: f64| {
+            let mut s = State::default();
+            let mut peak = 0.0f64;
+            for n in 0..48_000 {
+                let y = s.tick(&c, (2.0 * std::f64::consts::PI * f * n as f64 / rate).sin());
+                if n > 24_000 {
+                    peak = peak.max(y.abs());
+                }
+            }
+            peak
+        };
+        assert!((gain(2000.0) - 1.0).abs() < 0.01);
+        assert!(gain(200.0) < 0.2);
+        assert!(gain(15_000.0) < 0.3);
+    }
 
     #[test]
     fn k_weighting_matches_bs1770_table_at_48k() {

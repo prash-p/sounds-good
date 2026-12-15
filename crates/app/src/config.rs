@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use sounds_good_dsp::Params;
+use sounds_good_dsp::{Params, Preset};
 
 /// How system audio is routed through the processor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -77,6 +77,35 @@ impl Default for Settings {
     }
 }
 
+/// Sound settings added after the settings file format was first used.
+const NEWER_PARAMS: [&str; 3] = ["speech_leveling", "effects_headroom_db", "dialogue_boost_db"];
+
+/// Fills in the settings a file from an older version did not have, from
+/// the preset the rest of them match, so that someone who chose Night still
+/// has Night after an update rather than a "Custom" mix of Night and the
+/// defaults. Settings that match no preset keep the defaults.
+fn complete_params(params: Params, missing: &[&str]) -> Params {
+    if missing.is_empty() {
+        return params;
+    }
+    for preset in Preset::ALL {
+        let p = Params::preset(preset);
+        let mut candidate = params;
+        for key in missing {
+            match *key {
+                "speech_leveling" => candidate.speech_leveling = p.speech_leveling,
+                "effects_headroom_db" => candidate.effects_headroom_db = p.effects_headroom_db,
+                "dialogue_boost_db" => candidate.dialogue_boost_db = p.dialogue_boost_db,
+                _ => {}
+            }
+        }
+        if candidate.matching_preset() == Some(preset) {
+            return candidate;
+        }
+    }
+    params
+}
+
 impl Settings {
     /// Forces every value into its valid range.
     pub fn sanitized(mut self) -> Self {
@@ -118,7 +147,20 @@ impl Settings {
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        Ok(toml::from_str::<Self>(text)?.sanitized())
+        let table: toml::Table = toml::from_str(text)?;
+        let missing: Vec<&str> = NEWER_PARAMS
+            .iter()
+            .copied()
+            .filter(|key| {
+                !table
+                    .get("params")
+                    .and_then(|p| p.as_table())
+                    .is_some_and(|p| p.contains_key(*key))
+            })
+            .collect();
+        let mut settings: Self = table.try_into()?;
+        settings.params = complete_params(settings.params, &missing);
+        Ok(settings.sanitized())
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -145,7 +187,6 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sounds_good_dsp::Preset;
 
     #[test]
     fn round_trips_through_toml() {
@@ -179,6 +220,40 @@ mod tests {
         assert_eq!(s.volume_db, 0.0);
         assert_eq!(s.safety_ms, 0.0);
         assert_eq!(s.params.comp_ratio, 1.0);
+    }
+
+    /// The `[params]` table a version without speech leveling and dialogue
+    /// enhancement wrote for a preset.
+    fn old_params_table(preset: Preset) -> String {
+        let mut text = toml::to_string(&Settings {
+            params: Params {
+                target_lufs: -18.0,
+                ..Params::preset(preset)
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        text = text
+            .lines()
+            .filter(|l| !NEWER_PARAMS.iter().any(|k| l.starts_with(k)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        text
+    }
+
+    #[test]
+    fn older_files_keep_their_preset() {
+        for preset in [Preset::Gentle, Preset::Movie, Preset::Night] {
+            let s = Settings::parse(&old_params_table(preset)).unwrap();
+            assert_eq!(s.params.matching_preset(), Some(preset));
+            assert_eq!(s.params.target_lufs, -18.0);
+        }
+        // A setting that is written down is kept, even if it now means that
+        // no preset matches.
+        let text = old_params_table(Preset::Night).replace("[params]", "[params]\ndialogue_boost_db = 1.0");
+        let s = Settings::parse(&text).unwrap();
+        assert_eq!(s.params.dialogue_boost_db, 1.0);
+        assert_eq!(s.params.matching_preset(), None);
     }
 
     #[test]
