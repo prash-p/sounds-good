@@ -15,6 +15,7 @@ use sounds_good_dsp::lin_to_db;
 
 use crate::backend;
 use crate::config::{Route, Settings};
+use crate::login;
 use crate::shared::{Shared, SourceVolume, Status};
 
 /// Log lines kept for the report.
@@ -204,6 +205,15 @@ pub fn report(settings: &Settings, live: Option<&Shared>) -> String {
         route_text(settings.route),
         available.join(", ")
     );
+    if login::SUPPORTED {
+        let yes_no = |b: bool| if b { "yes" } else { "no" };
+        let _ = writeln!(
+            out,
+            "- **Background:** starts at login: {}, keeps running when closed: {}",
+            yes_no(login::is_enabled()),
+            yes_no(settings.keep_running)
+        );
+    }
 
     match live {
         None => {
@@ -278,6 +288,7 @@ mod tests {
     fn report_without_a_running_engine() {
         let text = report(&Settings::default(), None);
         assert!(text.starts_with("### Sounds Good diagnostics"));
+        assert!(text.contains("keeps running when closed: yes"));
         assert!(text.contains(env!("CARGO_PKG_VERSION")));
         assert!(text.contains("**Status:** not running"));
         assert!(text.contains("<summary>Devices</summary>"));

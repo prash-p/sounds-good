@@ -12,6 +12,10 @@ come down. See the [README](https://github.com/prash-p/sounds-good#readme) for t
 
 `SHA256SUMS.txt` lists the checksums of all four.
 
+Closing the window keeps the sound processed, with an icon in the notification area, menu bar or
+panel to switch it, change the preset, open the window or quit. *Startup and background › Start at
+login* has it start with your session.
+
 ## Delay, measured
 
 | System | Route | Added delay |

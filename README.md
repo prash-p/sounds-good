@@ -177,6 +177,24 @@ end), so treat it as an experiment.
 
 Run it without arguments for the window. Settings are saved as you change them.
 
+**Closing the window does not stop it.** The sound stays processed, and an icon stays in the
+notification area by the clock (Windows; perhaps behind the ^ arrow), in the menu bar (macOS) or
+in the panel (Linux). Its menu switches the processing on and off, picks a preset, opens the
+window and quits. Opening Sounds Good again also brings the window back; it never runs twice. To
+stop it, use *Quit*: in the icon's menu, at the bottom of the window, or ⌘Q on macOS. If you would
+rather have the window's close button quit, untick *Startup and background › Keep processing when
+the window is closed*.
+
+*Startup and background › Start at login* starts it whenever you log in, processing, with only the
+icon showing. Your system lists it with the others that start at login, and you can switch it off
+there too: on Windows in Task Manager's *Startup apps*, on macOS under *System Settings › General ›
+Login Items* (move the app to Applications first), on Linux in your desktop's startup settings
+(it is `~/.config/autostart/sounds-good.desktop`).
+
+On Linux the icon needs a desktop that shows apps' icons in its panel. KDE, Cinnamon, Xfce, MATE,
+Budgie and Ubuntu's GNOME do; for GNOME elsewhere install the *AppIndicator and KStatusNotifierItem
+Support* extension. Without such a panel, open Sounds Good again to get the window back.
+
 There is also a command line:
 
 ```text
@@ -214,7 +232,12 @@ PipeWire session and checks that the device appears and becomes the default, tha
 exactly 72 samples (1.5 ms) later than without the program, that quiet sound is raised and loud
 sound is lowered with the peak at the ceiling, and that the previous default is restored on exit.
 System volume and mute, switching output devices, restarting the PipeWire daemon while running,
-and the two-device route were tested by hand.
+and the two-device route were tested by hand. `tests/e2e/linux-background.sh` runs the window on
+a virtual display and checks that closing it keeps the sound processed, that opening the program
+again brings the window back instead of starting a second copy, that the panel icon's menu works
+with and without the window (driven over D-Bus the way a panel does), that a start with
+`--background` (the login item) processes without a window, and that quitting restores the
+previous default output. The icon has not yet been looked at in a real desktop's panel.
 
 **macOS: tested end to end on a hosted Mac (macOS 15, Apple silicon).**
 `tests/e2e/macos-tap.sh` installs BlackHole as a stand-in for loudspeakers that can be recorded,
@@ -243,7 +266,8 @@ dropouts, no discontinuities), the handling of Core Audio buffer lists, and how 
 two devices follows the system volume (a turned-down cable or loopback device is divided out
 before processing and applied afterwards, in step with the sound that carries the change). They
 run in CI on Linux, Windows and macOS. Reading that volume from Windows and macOS has been
-compiled for both but not yet tried with real volume keys.
+compiled for both but not yet tried with real volume keys. The same goes for the icon in the
+notification area and the menu bar, hiding the window, and starting at login on those two systems.
 
 The macOS route follows the construction used by other pass-through tools
 ([FineTune](https://github.com/ronitsingh10/FineTune),
@@ -296,12 +320,16 @@ crates/app   routing, settings, command line and window
   backend/tap.rs        macOS: process tap and output device in one private aggregate device
   backend/devices.rs    any system: capture device to playback device
   bridge.rs             lock-free ring and drift-compensating resampler for the two-device route
+  background.rs, tray.rs, login.rs
+                        running without the window: one copy at a time, the icon and its menu,
+                        starting at login
 ```
 
 ```sh
 cargo test                        # unit tests
 cargo clippy --all-targets
 tests/e2e/linux-pipewire.sh       # Linux end-to-end test (needs pipewire, wireplumber, pipewire-pulse)
+tests/e2e/linux-background.sh     # Linux: window, panel icon and background (also needs xvfb, openbox, wmctrl, xdotool)
 tests/e2e/macos-tap.sh            # macOS; changes system settings, for throw-away machines only
 tests/e2e/windows-cable.sh        # Windows with VB-CABLE as the default output, in Git Bash
 tests/e2e/loop-delay.sh           # the delay of the two-device route, on any system

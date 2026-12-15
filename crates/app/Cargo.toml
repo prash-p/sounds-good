@@ -25,14 +25,22 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 [target.'cfg(windows)'.dependencies]
 # Already used by the audio library; for reading the system volume.
 windows = { version = "0.62", features = [
+    "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
 ] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# The icon in the notification area (Windows) and the menu bar (macOS).
+tray-icon = { version = "0.28", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = { version = "0.10", features = ["v0_3_44"] }
+# The icon in the panel (StatusNotifierItem over D-Bus; pure Rust, no GTK).
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -40,4 +48,5 @@ objc2-foundation = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-audio = "0.3"
 objc2-core-audio-types = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
 

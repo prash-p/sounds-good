@@ -55,6 +55,9 @@ pub struct Settings {
     pub make_default: bool,
     /// Whether routing starts as soon as the app does.
     pub autostart: bool,
+    /// Whether closing the window leaves the processing running, with the
+    /// app in the tray (or, without one, reachable by opening it again).
+    pub keep_running: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +72,7 @@ impl Default for Settings {
             buffer_frames: 0,
             make_default: true,
             autostart: true,
+            keep_running: true,
         }
     }
 }

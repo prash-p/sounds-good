@@ -31,7 +31,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libpipewire-0.3-dev libasound2-dev libclang-dev pkg-config \
-            pipewire pipewire-bin pipewire-pulse wireplumber pulseaudio-utils dbus
+            pipewire pipewire-bin pipewire-pulse wireplumber pulseaudio-utils dbus \
+            xvfb openbox wmctrl xdotool libglib2.0-bin libgl1-mesa-dri \
+            libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
       - uses: Swatinem/rust-cache@v2
       - name: Formatting
         run: cargo fmt --check
@@ -50,6 +52,8 @@ jobs:
         run: cargo build --release
       - name: End-to-end test against a headless PipeWire
         run: tests/e2e/linux-pipewire.sh
+      - name: End-to-end test of the window, the panel icon and the background
+        run: tests/e2e/linux-background.sh
       - uses: actions/upload-artifact@v4
         with:
           name: sounds-good-linux-x86_64
