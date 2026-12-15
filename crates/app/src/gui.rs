@@ -1176,6 +1176,7 @@ impl App<'_> {
         .on_hover_text("It has not been tried on many real computers yet; every report helps");
         ui.add_space(4.0);
         ui.weak(format!("Sounds Good {}", env!("CARGO_PKG_VERSION")));
+        ui.weak("Speech detection: Silero VAD, © Silero Team, MIT licence");
     }
 }
 

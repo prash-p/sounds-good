@@ -1,38 +1,59 @@
 # Sounds Good
 
-Evens out the volume of whatever your computer is playing. Quiet dialogue comes up, loud action
-scenes and soundtracks come down, and nothing ever jumps out at you, so you can stop riding the
-volume control during a film.
+Evens out the volume of whatever your computer is playing. Quiet dialogue comes up and stands out
+from the music and effects around it, loud action scenes and soundtracks come down, and nothing
+ever jumps out at you, so you can stop riding the volume control during a film.
 
 It works on the sound of the whole system (browser, video player, games, anything). The
 processing itself delays the sound by 1.5 ms. On Linux that is all there is; on macOS and Windows
 the operating system adds a good deal more on the way through, see [Delay](#delay).
 
-<img src="docs/screenshot.png" width="330" alt="The Sounds Good window: an on/off switch, three presets, a graph of loudness before and after, and gain meters">
+<img src="docs/screenshot.png" width="330" alt="The Sounds Good window during a film: an on/off switch, four presets, a graph of loudness before and after, and meters for the dialogue boost, leveler, compressor and limiter">
 
 ## What it does to the sound
 
-Three stages, in this order:
+It listens for speech all the time, with a small neural network: the
+[Silero](https://github.com/snakers4/silero-vad) voice activity detector, version 6, rewritten in
+plain Rust so that nothing else needs installing (it agrees with the original to 0.001 and takes
+about 0.3 % of one processor core). What it hears steers the four stages the sound goes through:
 
-1. **Leveler.** Measures loudness the way broadcast standards do (ITU-R BS.1770, the "LUFS" scale)
+1. **Dialogue enhancement.** While someone speaks, the range that carries speech (around 2 kHz) is
+   raised in the centre of the stereo image, where films and videos put their dialogue, and the
+   sides are lowered a little. With 5.1 or 7.1 sound the centre channel is raised instead. Nothing
+   changes while nobody speaks, and the change fades in and out. Measured with music and speech
+   mixed at the same loudness, a boost of 4 dB (the Movie preset) lifts the speech 1.6 dB above
+   the music on a wide stereo mix, 9 dB lifts it 4.4 dB; music mixed to the centre gains less.
+2. **Leveler.** Measures loudness the way broadcast standards do (ITU-R BS.1770, the "LUFS" scale)
    and slowly turns the volume up or down towards a target. This is the hand on the volume knob.
-   It holds still during pauses so the room noise in a quiet scene is not pumped up.
-2. **Compressor.** Catches what is too fast for the leveler: a shout, a door slam, the first
+   It holds still during pauses so the room noise in a quiet scene is not pumped up. *Following
+   the dialogue* (on in every preset), it brings the dialogue to the target and leaves the music,
+   ambience and room tone between the lines where the mix put them relative to the dialogue,
+   instead of turning those up to the target too. Loud effects between lines come down to the
+   level of the dialogue (Movie, Night) or a few dB above it (Gentle, Leveling).
+3. **Compressor.** Catches what is too fast for the leveler: a shout, a door slam, the first
    second of a loud scene.
-3. **Limiter.** Looks 1.5 ms ahead and guarantees that the output never exceeds the ceiling
-   (−1 dBFS), so the gain added by the first two stages can never clip.
+4. **Limiter.** Looks 1.5 ms ahead and guarantees that the output never exceeds the ceiling
+   (−1 dBFS), so the gain added by the earlier stages can never clip.
 
-Three presets set how hard they work:
+Four presets set how hard they work:
 
-| Preset     | For                                                      | Loudness range of a test film (22 LU) |
-|------------|----------------------------------------------------------|---------------------------------------|
-| **Gentle** | Taking the edge off loud scenes, keeping most dynamics   | 15 LU                                 |
-| **Movie**  | Clear dialogue, tamed action. The default                | 8 LU                                  |
-| **Night**  | Nearly constant volume: late nights, laptops, small speakers | 4 LU                              |
+| Preset       | For                                                                     | Loudness range of a test film (22 LU) |
+|--------------|-------------------------------------------------------------------------|---------------------------------------|
+| **Leveling** | One volume for videos, adverts and apps one after another; scenes and songs keep their own ups and downs | left as it is   |
+| **Gentle**   | Taking the edge off loud scenes, keeping most dynamics                  | 16 LU                                 |
+| **Movie**    | Clear dialogue, tamed action. The default                               | 9 LU                                  |
+| **Night**    | Nearly constant volume: late nights, laptops, small speakers            | 5 LU                                  |
+
+Leveling turns slowly and has no compressor: two videos 12 dB apart end up within 3 dB of each
+other, while loud and soft phrases 8 dB apart within each keep more than 6 dB of that. On 14 minutes of a real
+film (*His Girl Friday*, 1940), Movie took the loudness range from 8.6 to 5.6 LU and Leveling to
+7.9 LU, and the speech detector heard speech in 80 % of it.
 
 The window also has a volume control, a target loudness, and a "Fine tuning" section with every
-parameter for those who want them. Switching the processing off is click-free and keeps the timing
-the same.
+parameter for those who want them, including how much the dialogue is raised. A *Dialogue* meter
+lights up while speech is heard and shows the boost. Switching the processing off is click-free
+and keeps the timing the same. The presets can also be picked automatically, by the device the
+sound plays on, the app playing and the time of day: see [Automatic presets](#automatic-presets).
 
 ## Delay
 
@@ -106,6 +127,22 @@ your previous default device comes back.
 
 This needs PipeWire, which every current desktop distribution uses. The system volume keys keep
 working as usual: they control the "Sounds Good" device, and the leveler is not fooled by them.
+
+**Surround sound.** Normally the device is stereo, so a player mixes a film's 5.1 or 7.1 sound
+down to stereo before Sounds Good gets it, and the centre channel, which carries the dialogue,
+ends up 3 dB down like everything else. Under *Devices and routing › Surround sound* the device
+can take 7.1 instead, and then
+
+- *Mix it down to stereo, dialogue first* mixes it down here, with the centre at full level (the
+  surround channels 3 dB down, the LFE 6 dB down), before processing: dialogue comes out 3 dB
+  clearer against the rest before the dialogue enhancement even starts. For stereo speakers and
+  headphones.
+- *Keep it, for a surround system* processes all the channels and plays them on as they are,
+  with the dialogue enhancement raising the centre channel. For a 5.1 or 7.1 system.
+
+Stereo played into the 7.1 device arrives on its front pair only and comes out unchanged, unless
+PipeWire was set up to spread stereo over all the channels (upmixing, off by default since
+PipeWire 0.3.68).
 
 ### macOS (14.2 or later)
 
@@ -195,12 +232,41 @@ On Linux the icon needs a desktop that shows apps' icons in its panel. KDE, Cinn
 Budgie and Ubuntu's GNOME do; for GNOME elsewhere install the *AppIndicator and KStatusNotifierItem
 Support* extension. Without such a panel, open Sounds Good again to get the window back.
 
-There is also a command line:
+### Automatic presets
+
+Under *Automatic presets*, rules pick the preset by what is going on. A rule has a preset and up to
+three conditions, all of which must hold:
+
+- *Playing on* a device: laptop speakers → Night, headphones → Gentle, the AV receiver → Leveling;
+- *While playing* an app: part of its name is enough ("chrome" also finds "Google Chrome Helper");
+- *From* one time of day *to* another, across midnight if need be.
+
+The first rule that fits applies; when none does, your own choice does. A rule's preset is applied
+when the rule starts to fit, so you can still pick another one meanwhile: that lasts until the
+situation changes (another rule fits, or none). The window and the icon's menu say when a preset
+was picked automatically, and the section shows what the rules see right now. In the settings
+file the rules look like this:
+
+```toml
+[[profiles.rules]]
+preset = "night"
+output = "Speakers"
+between = ["22:00", "07:00"]
+
+[[profiles.rules]]
+preset = "leveling"
+app = "Firefox"
+```
+
+Which apps are playing is known on Linux (PipeWire route), on macOS and on Windows; not on Linux's
+route between two devices.
+
+### Command line
 
 ```text
-sounds-good run [--preset gentle|movie|night] [--route auto|pipewire|tap|devices]
+sounds-good run [--preset leveling|gentle|movie|night] [--route auto|pipewire|tap|devices]
                 [--capture ID] [--output ID] [--volume DB] [--buffer-frames N]
-                [--bypass] [--duration SECONDS] [--quiet]
+                [--surround off|mix-down|keep] [--bypass] [--duration SECONDS] [--quiet]
                                process system audio without a window, until Ctrl-C
 sounds-good devices            list the routes and devices on this system
 sounds-good process IN.wav OUT.wav [--preset NAME]
@@ -212,6 +278,8 @@ sounds-good diagnostics [--run SECONDS]
 ```
 
 `--bypass` passes the sound through unprocessed, which is what the delay measurements use.
+`--surround` is the Linux setting described above. Automatic presets apply in the app, not in
+`run`, which uses the preset it is given.
 `--buffer-frames` sets the size of the audio cycle on the routes where the program has a say (the
 macOS tap, default 256; between two devices, default 256 at 48 kHz); smaller is a little faster
 and more likely to crackle. `RUST_LOG=info` (or `debug`) makes it say more about what it is doing.
@@ -230,7 +298,9 @@ Nobody has yet *listened* to it on macOS or Windows.
 **Linux: tested end to end, on every push.** `tests/e2e/linux-pipewire.sh` starts a private
 PipeWire session and checks that the device appears and becomes the default, that sound arrives
 exactly 72 samples (1.5 ms) later than without the program, that quiet sound is raised and loud
-sound is lowered with the peak at the ceiling, and that the previous default is restored on exit.
+sound is lowered with the peak at the ceiling, that the program knows which device it plays on and
+which apps play into it, that the previous default is restored on exit, and that with surround
+sound mixed down each of six channels arrives in the stereo output at its intended level.
 System volume and mute, switching output devices, restarting the PipeWire daemon while running,
 and the two-device route were tested by hand. `tests/e2e/linux-background.sh` runs the window on
 a virtual display and checks that closing it keeps the sound processed, that opening the program
@@ -258,8 +328,11 @@ program finds the cable's recording end by itself and stops cleanly. Playing on 
 and the window have not been tried on Windows, and the hosted machine has no devices other than
 the cable.
 
-**All systems: the signal processing and the plumbing around it.** About a hundred unit tests
-cover the loudness measurement against the standard's reference values, the limiter's guarantee
+**All systems: the signal processing and the plumbing around it.** About 150 unit tests cover the
+speech detector (against the original model's output for four seconds of a recorded reading, and
+against music, noise and silence, at several sample rates and levels), the dialogue enhancement,
+the speech-steered leveler, the rules for automatic presets, the loudness measurement against the
+standard's reference values, the limiter's guarantee
 for hostile input at every look-ahead and sample rate, click-free bypass, the clock-drift
 compensation between two devices (simulated for two minutes with clocks 300 ppm apart: no
 dropouts, no discontinuities), the handling of Core Audio buffer lists, and how the route between
@@ -315,7 +388,12 @@ over before posting, since device names can contain your name. Common problems f
 
 ```text
 crates/dsp   the signal processing: no dependencies, no unsafe code, no allocation while running
+  speech/               the speech detector: Silero VAD's network in plain Rust, and its weights
+  dialogue.rs           dialogue enhancement
+  leveler.rs, compressor.rs, limiter.rs, surround.rs
 crates/app   routing, settings, command line and window
+  profiles.rs           automatic presets
+  backend/apps.rs       which apps are playing (Windows, macOS; PipeWire follows its own graph)
   backend/pipewire.rs   Linux: virtual sink and output stream driven in the same graph cycle
   backend/tap.rs        macOS: process tap and output device in one private aggregate device
   backend/devices.rs    any system: capture device to playback device
@@ -335,6 +413,10 @@ tests/e2e/windows-cable.sh        # Windows with VB-CABLE as the default output,
 tests/e2e/loop-delay.sh           # the delay of the two-device route, on any system
 ```
 
+The speech detector's weights (`crates/dsp/src/speech/silero_vad_16k.bin`) and the reference
+output its test compares against are made from the released model with
+`scripts/export-silero.py`; the script says how.
+
 CI (`.github/workflows/ci.yml`) runs all of this on every push. To publish a release, open the
 *Actions* tab, choose *Release › Run workflow* and enter a version such as `v0.1.0`:
 `.github/workflows/release.yml` builds every download, creates the tag and publishes the release
@@ -344,4 +426,6 @@ Windows program and signs and notarizes the macOS app once the accounts and secr
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The speech detector's network and weights come from
+[Silero VAD](https://github.com/snakers4/silero-vad), © Silero Team, also under the MIT licence;
+see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

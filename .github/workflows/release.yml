@@ -71,7 +71,7 @@ jobs:
             libpipewire-0.3-dev libasound2-dev libclang-dev pkg-config
           cargo build --release --locked
           mkdir "$STEM"
-          cp target/release/sounds-good README.md LICENSE "$STEM/"
+          cp target/release/sounds-good README.md LICENSE THIRD-PARTY-NOTICES.md "$STEM/"
           tar -czf "$STEM.tar.gz" "$STEM"
           echo "FILE=$STEM.tar.gz" >> "$GITHUB_ENV"
           ./target/release/sounds-good --version
@@ -121,7 +121,7 @@ jobs:
             echo "::notice::The Windows program is not signed: SIGNPATH_API_TOKEN or SIGNPATH_ORGANIZATION_ID is not set (docs/signing.md)."
           fi
           mkdir "$STEM"
-          cp target/release/sounds-good.exe README.md LICENSE "$STEM/"
+          cp target/release/sounds-good.exe README.md LICENSE THIRD-PARTY-NOTICES.md "$STEM/"
           7z a -tzip "$STEM.zip" "$STEM" > /dev/null
           echo "FILE=$STEM.zip" >> "$GITHUB_ENV"
 
@@ -156,7 +156,7 @@ jobs:
           fi
           mkdir "$STEM"
           ditto "target/universal/Sounds Good.app" "$STEM/Sounds Good.app"
-          cp README.md LICENSE "$STEM/"
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md "$STEM/"
           ditto -c -k --keepParent "$STEM" "$STEM.zip"
           echo "FILE=$STEM.zip" >> "$GITHUB_ENV"
           "target/universal/Sounds Good.app/Contents/MacOS/sounds-good" --version
