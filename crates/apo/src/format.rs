@@ -3,6 +3,8 @@
 
 /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
 pub(crate) const IEEE_FLOAT: u128 = 0x00000003_0000_0010_8000_00aa00389b71;
+/// `KSDATAFORMAT_SUBTYPE_PCM`.
+const PCM: u128 = 0x00000001_0000_0010_8000_00aa00389b71;
 
 /// An uncompressed format (`UNCOMPRESSEDAUDIOFORMAT`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +38,24 @@ impl Format {
     /// 32-bit floating point samples: the only kind that is processed.
     pub fn is_float32(&self) -> bool {
         self.kind == IEEE_FLOAT && self.container_bytes == 4 && self.valid_bits == 32
+    }
+}
+
+/// For the diagnostic log: "48000 Hz, 2 channels, 32-bit float".
+impl std::fmt::Display for Format {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} Hz, {} channels, ", self.rate, self.channels)?;
+        if self.is_float32() {
+            f.write_str("32-bit float")
+        } else if self.kind == PCM {
+            write!(f, "{}-bit integer in {} bytes", self.valid_bits, self.container_bytes)
+        } else {
+            write!(
+                f,
+                "{} bits in {} bytes, of kind {:032x}",
+                self.valid_bits, self.container_bytes, self.kind
+            )
+        }
     }
 }
 
@@ -150,7 +170,7 @@ mod tests {
             assert_eq!(bad.checked(), None, "{bad:?}");
         }
         let pcm16 = Format {
-            kind: 0x00000001_0000_0010_8000_00aa00389b71,
+            kind: PCM,
             container_bytes: 2,
             valid_bits: 16,
             ..f
@@ -159,6 +179,23 @@ mod tests {
         assert_eq!(pcm16.frame_bytes(), 4);
         // 24 bits in 32: not float either.
         assert!(!Format { valid_bits: 24, ..f }.is_float32());
+    }
+
+    #[test]
+    fn formats_read_well_in_the_log() {
+        let f = float(2, 48_000.0);
+        assert_eq!(f.to_string(), "48000 Hz, 2 channels, 32-bit float");
+        let pcm24 = Format {
+            kind: PCM,
+            valid_bits: 24,
+            ..float(6, 44_100.0)
+        };
+        assert_eq!(pcm24.to_string(), "44100 Hz, 6 channels, 24-bit integer in 4 bytes");
+        let odd = Format { kind: 7, ..f };
+        assert_eq!(
+            odd.to_string(),
+            "48000 Hz, 2 channels, 32 bits in 4 bytes, of kind 00000000000000000000000000000007"
+        );
     }
 
     #[test]
