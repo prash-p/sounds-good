@@ -125,6 +125,7 @@ mod exports {
         // As part of another object (the audio engine makes it so), only
         // its own IUnknown may be asked for, as COM's rules say.
         if !outer.is_null() && *iid != IUnknown::IID {
+            debug_log(&format!("asked to be made part of another object, as {iid:?}"));
             return CLASS_E_NOAGGREGATION;
         }
         let hr = catch_unwind(AssertUnwindSafe(|| {
@@ -143,14 +144,14 @@ mod exports {
             }
         }))
         .unwrap_or(E_UNEXPECTED);
-        debug_log(&format!(
-            "created{}, as {iid:?}: {hr:?}",
-            if outer.is_null() {
-                ""
-            } else {
-                " as part of another object"
-            }
-        ));
+        if hr.is_err() {
+            debug_log(&format!(
+                "process {} could not have it made{}, as {iid:?}: {hr:?}",
+                // SAFETY: no preconditions.
+                unsafe { GetCurrentProcessId() },
+                if outer.is_null() { "" } else { " part of another object" }
+            ));
+        }
         hr
     }
 
@@ -177,13 +178,7 @@ mod exports {
                 *out = std::ptr::null_mut();
                 return CLASS_E_CLASSNOTAVAILABLE;
             }
-            let hr = factory_query_interface(factory(), iid, out);
-            debug_log(&format!(
-                "process {} asked for the class, as {:?}: {hr:?}",
-                GetCurrentProcessId(),
-                iid.as_ref()
-            ));
-            hr
+            factory_query_interface(factory(), iid, out)
         }
     }
 
