@@ -9,7 +9,7 @@ from the music and effects around it, loud action scenes and soundtracks come do
 ever jumps out at you, so you can stop riding the volume control during a film.
 
 It works on the sound of the whole system (browser, video player, games, anything). The
-processing itself delays the sound by 1.5 ms. On Linux that is all there is; on macOS and Windows
+processing itself delays the sound by 1.5 ms. On Linux and Windows that is all there is; on macOS
 the operating system adds a good deal more on the way through, see [Delay](#delay).
 
 <img src="docs/screenshot.png" width="330" alt="The Sounds Good window during a film: an on/off switch, four presets, a graph of loudness before and after, and meters for the dialogue boost, leveler, compressor and limiter">
@@ -61,15 +61,17 @@ sound plays on, the app playing and the time of day: see [Automatic presets](#au
 
 ## Delay
 
-How much later the sound arrives with Sounds Good in the path than without it. All figures were
-measured, by playing clicks and recording what reaches the output device:
+How much later the sound arrives with Sounds Good in the path than without it. The figures were
+measured by playing clicks and recording what reaches the output device, except the one for
+Windows' audio engine, which follows from how that route works (see below):
 
 | System  | How audio is routed                                     | Added delay            |
 |---------|---------------------------------------------------------|------------------------|
 | Linux   | A virtual output device inside PipeWire                 | **1.5 ms**, exact to the sample |
+| Windows | Inside Windows' audio engine (nothing else to install)  | **1.5 ms**             |
 | macOS   | A tap on the output device (nothing to install)         | **75–100 ms**          |
 | macOS   | Through the BlackHole loopback driver                   | **26 ms**              |
-| Windows | Through the VB-CABLE virtual cable                      | **110–135 ms**         |
+| Windows | Through the VB-CABLE virtual cable (ARM computers)      | 110–135 ms             |
 | Linux   | Between two devices (only needed without PipeWire)      | 28–30 ms               |
 
 The 1.5 ms is the limiter's look-ahead, the one delay that is needed for the result to be clean.
@@ -77,25 +79,32 @@ Everything above that is time the sound spends in the operating system on its wa
 and back:
 
 - **Linux.** Capture and playback run in the same PipeWire cycle. Nothing is added.
+- **Windows, audio engine.** The processing runs inside Windows' audio engine, as one of its
+  effects, on the same buffer in the same cycle: it adds its look-ahead and nothing else. It
+  tells Windows that delay, and reports it to the window (`sounds-good apo status` shows it). It
+  has not been measured with clicks: on the test machine, the cable the sound is recorded from
+  varies by more than 1.5 ms from one start to the next.
 - **macOS, tap.** Core Audio hands a tap's sound over late and plays the result late (it reports
   1024 frames of safety margin each way). The figure changes from start to start and with the
   player, most often landing near 89 ms; neither a smaller buffer of ours nor a different kind of
   tap moves it much.
 - **macOS, BlackHole.** The sound crosses from one device to another, which costs a few short
   buffers. This is the faster way on a Mac, at the price of installing a driver.
-- **Windows.** Of the 110–135 ms, a little over 100 ms are spent in the virtual cable and in
-  Windows' own buffers before and after the program (measured with nothing in between: about
+- **Windows, cable.** Of the 110–135 ms, a little over 100 ms are spent in the virtual cable and
+  in Windows' own buffers before and after the program (measured with nothing in between: about
   60 ms inside the cable, 35 ms of output buffer, 10 ms of input buffer). The program's share is
-  about 22 ms.
+  about 22 ms. Sounds Good takes this way only where the audio engine route is not possible
+  (Windows on ARM), or when it is chosen.
 
 For scale: viewers start to notice sound that is *late* at around 125 ms and sound that is *early*
 at around 45 ms (ITU-R BT.1359), and 30 ms is the delay of sitting 10 m from a loudspeaker. So
-Linux and the BlackHole route are far on the safe side, the macOS tap is under the threshold but
-not by a wide margin, and **Windows is at the threshold: lip-sync can be visibly off there.** A
-video player with an audio-delay setting can cancel it exactly (VLC: *Tools › Track
-Synchronization*, mpv: `--audio-delay=-0.12`, IINA: *Audio › Audio Delay*); a browser cannot.
+Linux, Windows' audio engine and the BlackHole route are far on the safe side, the macOS tap is
+under the threshold but not by a wide margin, and **the Windows cable is at the threshold:
+lip-sync can be visibly off there.** A video player with an audio-delay setting can cancel it
+exactly (VLC: *Tools › Track Synchronization*, mpv: `--audio-delay=-0.12`, IINA: *Audio › Audio
+Delay*); a browser cannot.
 
-The macOS and Windows figures come from the virtual machines the tests run on (see
+The macOS and Windows cable figures come from the virtual machines the tests run on (see
 [What has been tested](#what-has-been-tested)), not from a physical Mac or PC. The parts that
 dominate them are in the operating system and the drivers, so real machines should be close, but
 that has not been measured. `tests/e2e/` has the scripts to repeat the measurement on your own.
@@ -390,7 +399,19 @@ for the tap and for the BlackHole route. The permission dialog cannot be clicked
 machine, so the test grants the permission behind the system's back; the dialog itself, real
 loudspeakers, Bluetooth and AirPlay devices, and sleep and wake are untested.
 
-**Windows: tested end to end on a hosted Windows Server machine with VB-CABLE.**
+**Windows: tested end to end on a hosted Windows Server machine (Windows Server 2025, the same
+audio engine as Windows 11 24H2) with VB-CABLE.** `tests/e2e/windows-apo.sh` sets the audio engine
+route up on the cable, plays a quiet tone into it and records what comes out at the cable's other
+end. It checks that setting up without naming a device leaves a virtual cable alone, that setting
+up again changes nothing, that Windows' audio engine loads the component, that the tone comes
+through untouched while no window runs and while the processing is switched off, that the Night
+preset raises it by about 19 dB, that `apo status` and the window report playing, processing and
+the 1.5 ms delay, and that removing it puts the cable's effects back exactly as they were, takes
+the registration out, and leaves the tone as it was. The cable passes the system volume on
+unchanged, so where Windows applies it relative to the processing could not be checked there
+(Windows applies it after its effects, by Microsoft's account). A device with effects of its
+maker's, which Sounds Good then runs after itself, the window's *Set it up* button and its
+administrator prompt, and Windows 10 have not been tried.
 `tests/e2e/windows-cable.sh` plays clicks into the cable and has Sounds Good pass them from the
 cable's recording end back to its playback end 12 dB quieter, so that each click goes round and
 round. That every round is exactly 12 dB below the last shows that the sound passes through at
@@ -423,14 +444,19 @@ not, fills in what is missing above. There is a short form for it:
 [Tried it on my computer](https://github.com/prash-p/sounds-good/issues/new?template=hardware_report.yml)
 (also under *Help* in the window).
 
-### What would make Windows and macOS as fast as Linux
+### What would make macOS as fast as Linux and Windows
 
-On Linux the program sits *inside* the audio system's own processing cycle. The equivalent on
-Windows is an audio processing object (an "APO", the mechanism behind
-[Equalizer APO](https://sourceforge.net/projects/equalizerapo/)), and on macOS an audio driver
-of one's own in place of the tap. Either would bring the delay down to the 1.5 ms of the
-look-ahead. Both are system components that have to be installed with administrator rights and,
-to be done properly, signed; neither is part of this version.
+On Linux the program sits *inside* the audio system's own processing cycle, and on Windows it
+does the same as an audio processing object (an "APO", the mechanism behind
+[Equalizer APO](https://sourceforge.net/projects/equalizerapo/)). The equivalent on macOS is an
+audio driver of one's own in place of the tap, which would bring the delay there down to the
+1.5 ms of the look-ahead too. It is a system component that has to be installed with
+administrator rights and signed by Apple's rules; it is not part of this version.
+
+Windows' way of adding an effect to a device is meant for the makers of its drivers: Sounds Good
+writes the device's effect settings in the registry itself, as Equalizer APO does, which
+Microsoft does not document for that purpose. A Windows update could change how those settings
+are read; the end-to-end test above would show it.
 
 ## If something is wrong
 
@@ -449,7 +475,9 @@ over before posting, since device names can contain your name. Common problems f
   did. "Not set up": set it up for that device. "Has not played since it was set up": Windows did
   not load it; restarting the computer loads every device's effects afresh, and if that does not
   help, please report it with the diagnostics. "Passed through": no window runs, or the processing
-  is switched off.
+  is switched off. What the component itself says can be read with
+  [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview), run as administrator
+  with *Capture › Capture Global Win32* on: its lines start with "Sounds Good APO".
 - **No sound at all after setting it up (Windows).** Remove it (*Remove from Windows*, or
   `sounds-good apo uninstall`), which puts back the devices' effects as they were, and please
   report it with the diagnostics.
