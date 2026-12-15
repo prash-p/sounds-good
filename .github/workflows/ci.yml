@@ -38,16 +38,16 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       - name: Lints
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints for Windows and macOS
         # Checked from here on every push, so the more expensive runners
         # only have to build, test and run.
         run: |
           rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
-          cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-          cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings
+          cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
       - name: Tests
-        run: cargo test
+        run: cargo test --workspace
       - name: Release build
         run: cargo build --release
       - name: End-to-end test against a headless PipeWire
@@ -68,7 +68,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - name: Tests
-        run: cargo test
+        run: cargo test --workspace
+      - name: Build the audio engine component (APO)
+        run: cargo build -p sounds-good-apo --profile apo --locked
       - name: Release build
         run: cargo build --release
       - name: Smoke test

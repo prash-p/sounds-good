@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/dsp", "crates/app"]
+members = ["crates/dsp", "crates/link", "crates/apo", "crates/app"]
+# The APO is built on its own, with its own profile (see below).
+default-members = ["crates/dsp", "crates/link", "crates/app"]
 
 [workspace.package]
 version = "0.3.0"
@@ -15,6 +17,14 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The APO, the DLL that runs inside the Windows audio engine: as fast as a
+# release build, but a panic unwinds, so that the DLL can catch it and let the
+# sound through rather than take down the audio of the whole computer.
+#   cargo build -p sounds-good-apo --profile apo
+[profile.apo]
+inherits = "release"
+panic = "unwind"
 
 # The DSP must stay fast even in debug builds, otherwise a debug run of the app
 # glitches and tells you nothing about real behaviour.

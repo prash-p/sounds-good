@@ -36,6 +36,7 @@
 mod biquad;
 mod compressor;
 mod dialogue;
+mod gain;
 mod leveler;
 mod limiter;
 pub mod loudness;
@@ -47,6 +48,7 @@ pub mod surround;
 
 pub use compressor::Compressor;
 pub use dialogue::DialogueEnhancer;
+pub use gain::SmoothGain;
 pub use leveler::Leveler;
 pub use limiter::Limiter;
 pub use params::{Params, Preset};
