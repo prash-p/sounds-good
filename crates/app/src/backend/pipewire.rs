@@ -219,6 +219,19 @@ struct Connection {
     _registry_listener: pw::registry::Listener,
 }
 
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // The listeners hold on to the graph, which holds them: let go of
+        // them, and of the proxies, while the connection is still there.
+        if let Ok(mut graph) = self.graph.try_borrow_mut() {
+            graph.players.clear();
+            graph.metadata_listener = None;
+            graph.metadata = None;
+            graph.shared = None;
+        }
+    }
+}
+
 impl Connection {
     fn open(make_default: bool) -> anyhow::Result<Self> {
         pw::init();
