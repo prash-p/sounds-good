@@ -35,11 +35,13 @@ trap 'rm -rf "$WORK"' EXIT
 FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
 
-LISTING=$("$BIN" devices 2>/dev/null | tr -d '\r')
-PLAYBACK_ID=$(awk '
-    /capture from:/ { exit }
-    index($0, "VB-Audio Virtual Cable") && index($0, "(system default)") { hit = 1; next }
-    hit && /id:/ { sub(/^ *id: */, ""); print; exit }' <<< "$LISTING")
+# The cable's playback end is the default output; its id as this route
+# lists it (the route between two devices lists it with another).
+PLAYBACK_ID=$("$BIN" devices 2>/dev/null | tr -d '\r' | awk '
+    index($0, "Inside Windows") == 1 { ours = 1; next }
+    ours && /^[^ ]/ { exit }
+    ours && index($0, "VB-Audio Virtual Cable") && index($0, "(system default)") { hit = 1; next }
+    hit && /id:/ { sub(/^ *id: */, ""); print; exit }')
 if [ -z "$PLAYBACK_ID" ]; then
     echo "::warning::no virtual cable on this machine; the audio engine route was not exercised"
     exit 0

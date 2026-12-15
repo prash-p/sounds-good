@@ -35,7 +35,7 @@ body:
     attributes:
       label: How the sound gets to you
       description: The route and the devices, in your own words.
-      placeholder: "e.g. VB-CABLE to the Realtek speakers; BlackHole to AirPods; PipeWire to HDMI on the TV"
+      placeholder: "e.g. inside Windows' audio engine, on the Realtek speakers; BlackHole to AirPods; PipeWire to HDMI on the TV"
   - type: textarea
     id: diagnostics
     attributes:

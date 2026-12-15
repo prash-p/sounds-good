@@ -61,7 +61,8 @@ builds made on GitHub's own runners (which the release workflow uses).
    project's page (a draft is below).
 2. **Set up the project** in SignPath once accepted: project slug `sounds-good`, GitHub.com as
    its trusted build system, a signing policy with slug `release-signing`, and this artifact
-   configuration (the workflow uploads the program alone, which GitHub wraps in a zip file):
+   configuration. The workflow uploads the program and the component it installs in Windows'
+   audio engine, which GitHub wraps in one zip file:
 
    ```xml
    <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
@@ -69,12 +70,19 @@ builds made on GitHub's own runners (which the release workflow uses).
        <pe-file path="sounds-good.exe">
          <authenticode-sign/>
        </pe-file>
+       <pe-file path="sounds_good_apo.dll">
+         <authenticode-sign/>
+       </pe-file>
      </zip-file>
    </artifact-configuration>
    ```
 
-   Add the metadata restrictions the foundation asks for: the program carries the product name
-   *Sounds Good* and the version from `Cargo.toml` (`crates/app/build.rs` puts them in).
+   (A project set up before the component existed has only the first `pe-file`: add the second
+   before the next release, or its signing request fails.)
+
+   Add the metadata restrictions the foundation asks for: both files carry the product name
+   *Sounds Good* and the version from `Cargo.toml` (`crates/app/build.rs` and
+   `crates/apo/build.rs` put them in).
 3. **Secret and variable.**
 
    ```sh
@@ -85,8 +93,9 @@ builds made on GitHub's own runners (which the release workflow uses).
    If you chose other slugs: `gh variable set SIGNPATH_PROJECT_SLUG` and
    `gh variable set SIGNPATH_SIGNING_POLICY_SLUG`.
 
-On each release the Windows job uploads the program, waits for the signing request to be
-approved in SignPath (up to 40 minutes), checks the signature and packs the signed program.
+On each release the Windows job uploads the program and the DLL, waits for the signing request
+to be approved in SignPath (up to 40 minutes), checks both signatures and packs the signed
+files.
 
 A signature does not end SmartScreen's warning at once: it can still show for a new program
 until enough people have run it. Signed, that reputation is tied to the certificate and carries

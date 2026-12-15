@@ -23,7 +23,12 @@ trap 'rm -rf "$WORK"' EXIT
 "$BIN" devices
 # The cable's playback end is the default output. Its name differs between
 # driver versions ("CABLE Input", "Speakers"); the driver's name does not.
-LISTING=$("$BIN" devices 2>/dev/null | tr -d '\r')
+# Only this route's part of the listing counts: other routes name the same
+# devices with other ids.
+LISTING=$("$BIN" devices 2>/dev/null | tr -d '\r' | awk '
+    $0 == "Between two devices" { ours = 1; next }
+    ours && /^[^ ]/ { exit }
+    ours')
 PLAYBACK_ID=$(awk '
     /capture from:/ { exit }
     index($0, "VB-Audio Virtual Cable") && index($0, "(system default)") { hit = 1; next }

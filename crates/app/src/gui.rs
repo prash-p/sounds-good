@@ -1399,6 +1399,7 @@ impl App<'_> {
             return;
         }
         self.devices = None;
+        backend::forget_automatic();
         let installed = self.setup.last.as_ref().is_some_and(|r| r.ok);
         if self.core.engine.is_running() || installed {
             self.core.engine.start(self.core.settings.clone());
