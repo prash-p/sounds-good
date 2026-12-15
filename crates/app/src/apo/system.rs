@@ -425,8 +425,11 @@ fn describe(plan: &Plan, was_off: bool) -> String {
     } else {
         format!("set up {place}")
     };
-    if was_off {
-        text.push_str("; its audio enhancements were off: switched on for Sounds Good, while its own effects stay off");
+    match (was_off, plan.already) {
+        (false, _) => {}
+        (true, false) => text
+            .push_str("; its audio enhancements were off: switched on for Sounds Good, while its own effects stay off"),
+        (true, true) => text.push_str("; its audio enhancements were off: switched on again"),
     }
     text
 }

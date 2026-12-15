@@ -190,9 +190,60 @@ Either way this is needed once; after that it opens normally. If you prefer the 
 
 ### Windows
 
-Windows has no way for a program to step into the path between applications and the speakers
-without installing an audio driver, so one extra piece is needed: a virtual audio cable. Be aware
-of [what that costs in delay](#delay) before you set it up.
+Sounds Good works inside Windows' own audio engine. It adds itself to the effects of your output
+devices, the way an equalizer or the "sound enhancements" of a sound card's maker do (Windows calls
+such an effect an *audio processing object*, or APO). Nothing else needs installing, and the sound
+is 1.5 ms later than without it, as on Linux.
+
+1. Unpack the zip file and run `sounds-good.exe`. Keep `sounds_good_apo.dll` in the same folder:
+   it is the part that goes into the audio engine.
+2. The window asks for one more step: click *Set it up*. Windows asks for permission, and the
+   sound stops for a moment while Windows restarts its audio.
+
+The program is not yet signed with a code-signing certificate, so the first time Windows may show
+"Windows protected your PC". Click *More info*, then *Run anyway*.
+
+What setting it up does, all of which *Devices and routing › Remove from Windows* (or
+`sounds-good apo uninstall`) undoes:
+
+- copies `sounds_good_apo.dll` to `C:\Program Files\Sounds Good` and registers it with Windows;
+- adds it to the effects of every output device (speakers, headphones, HDMI, …), but not to
+  virtual cables. Where a device already has an effect of its maker's in that place, Sounds Good
+  runs that effect right after itself, so nothing is lost. What it changes is recorded, so that
+  removing it puts back exactly what was there;
+- makes `C:\ProgramData\Sounds Good`, where the window and the audio engine exchange settings and
+  meters.
+
+The sound is processed while the app runs, in the window or in the notification area. While it
+does not run, the sound passes through unchanged (still 1.5 ms later). Windows' sound settings
+choose which device plays, as always, and the volume keys work as usual: Windows applies the
+volume after its effects, so after the processing.
+
+A device added later (a USB headset, Bluetooth headphones) needs setting up too. When Windows
+plays on one that is not set up, the window says so and has a button for it. *Devices and
+routing* lists the output devices and where Sounds Good is set up.
+
+Good to know:
+
+- **Audio enhancements.** Windows loads effects only for a device whose *Audio enhancements* are
+  on (in *Settings › System › Sound*, under the device). Where they were off, setting up switches
+  them on for Sounds Good and takes the device's own effects out, so that those stay off; removing
+  it puts all of that back.
+- **Driver updates** can rewrite a device's effects and take Sounds Good out. The window then says
+  so and offers to set it up again.
+- **Exclusive mode.** A program that takes a device for itself (some music players' "WASAPI
+  exclusive" or ASIO output) bypasses Windows' audio engine with all its effects, this one
+  included.
+- **One setting for everyone.** The processing follows the last Sounds Good window started on the
+  computer, whoever started it.
+- **Windows on ARM.** The download is built for Intel and AMD processors, and the audio engine of
+  an ARM computer cannot load its component. There, Sounds Good uses the cable described below.
+
+#### Through a virtual cable (the earlier way)
+
+Before the audio engine route, Sounds Good needed a virtual audio cable, and it still works that
+way (choose *Between two devices* under *Devices and routing*). It is far slower: see
+[Delay](#delay).
 
 1. Install [VB-CABLE](https://vb-audio.com/Cable/) (free) and restart.
 2. In Windows sound settings, make the cable's playback end the default output device. It is
@@ -201,13 +252,15 @@ of [what that costs in delay](#delay) before you set it up.
    processed sound on your first real output device. If that is the wrong one (a monitor without
    speakers, for instance), pick the right one under *Devices and routing*.
 
-The program is not yet signed with a code-signing certificate, so the first time Windows may show
-"Windows protected your PC". Click *More info*, then *Run anyway*.
+The Windows volume keys then act on the cable rather than on your speakers. Sounds Good reads the
+cable's volume and applies it to what it plays, after the processing, so the keys keep working as
+a volume control. (Without that, Windows would turn the sound down before it reaches the program
+and the leveler would turn most of it back up.)
 
-The Windows volume keys now act on the cable rather than on your speakers. Sounds Good reads the
-cable's volume and applies it to what it plays, after the processing, so the keys keep working as a
-volume control. (Without that, Windows would turn the sound down before it reaches the program and
-the leveler would turn most of it back up.)
+**Coming from the cable?** As long as the cable is Windows' output and the audio engine route is
+not set up, *Automatic* keeps using the cable, and the window offers the new way. Once that is set
+up, make your speakers or headphones Windows' output again (the window has a button for the sound
+settings). VB-CABLE can stay installed, or be removed under *Settings › Apps*.
 
 Instead of a cable you can try any output device you are not listening to: make it the default
 and select it under *Devices and routing › Capture from*, where it appears with "(what it plays)".
@@ -268,7 +321,7 @@ route between two devices.
 ### Command line
 
 ```text
-sounds-good run [--preset leveling|gentle|movie|night] [--route auto|pipewire|tap|devices]
+sounds-good run [--preset leveling|gentle|movie|night] [--route auto|pipewire|tap|devices|apo]
                 [--capture ID] [--output ID] [--volume DB] [--buffer-frames N]
                 [--surround off|mix-down|keep] [--bypass] [--duration SECONDS] [--quiet]
                                process system audio without a window, until Ctrl-C
@@ -279,17 +332,27 @@ sounds-good config-path        print where the settings file is
 sounds-good diagnostics [--run SECONDS]
                                print a report to attach when something is wrong; with --run,
                                start the route first and report how it runs
+sounds-good apo install [--device ID]...
+sounds-good apo uninstall [--device ID]...
+sounds-good apo status         Windows: set up, remove or check the audio engine route; without
+                               --device, install sets up every output device but virtual cables,
+                               and uninstall removes it from all of them and from Windows
 ```
 
 `--bypass` passes the sound through unprocessed, which is what the delay measurements use.
+`apo install` and `apo uninstall` ask for administrator rights when they do not have them (Windows
+shows its prompt), and print what they did. `apo status` lists the output devices with their ids,
+whether Sounds Good is set up on each and what it last did there: playing or not, processed or
+passed through, sample rate and delay. On the audio engine route `run` does not process anything
+itself: it hands the settings to the audio engine and shows its meters.
 `--surround` is the Linux setting described above. Automatic presets apply in the app, not in
 `run`, which uses the preset it is given.
 `--buffer-frames` sets the size of the audio cycle on the routes where the program has a say (the
 macOS tap, default 256; between two devices, default 256 at 48 kHz); smaller is a little faster
 and more likely to crackle. `RUST_LOG=info` (or `debug`) makes it say more about what it is doing.
 
-The status line of the window and of `run` shows the added delay. On Linux with PipeWire that
-figure is exact. On the other routes it reads "at least": it is the part the program can see, and
+The status line of the window and of `run` shows the added delay. On Linux with PipeWire and in
+Windows' audio engine that figure is exact. On the other routes it reads "at least": it is the part the program can see, and
 the operating system adds to it as described under [Delay](#delay).
 
 ## What has been tested
@@ -375,14 +438,23 @@ over before posting, since device names can contain your name. Common problems f
 
 - **No sound at all (macOS).** The permission is missing; see above. Quitting the program brings
   the normal sound back.
-- **Lips and sound do not match.** See [Delay](#delay): use the BlackHole route on a Mac, and the
-  player's audio-delay setting where there is one.
-- **No sound, "nothing playing" (Windows).** Windows is not playing to the cable: check that
-  *CABLE Input* is the default output. Or the program may not listen to the cable: *Settings ›
+- **Lips and sound do not match.** See [Delay](#delay): use the audio engine route on Windows, the
+  BlackHole route on a Mac, and the player's audio-delay setting where there is one.
+- **The sound is not processed (Windows).** `sounds-good apo status` (or the window's *Devices and
+  routing*) says, for each output device, whether Sounds Good is set up there and what it last
+  did. "Not set up": set it up for that device. "Has not played since it was set up": Windows did
+  not load it; restarting the computer loads every device's effects afresh, and if that does not
+  help, please report it with the diagnostics. "Passed through": no window runs, or the processing
+  is switched off.
+- **No sound at all after setting it up (Windows).** Remove it (*Remove from Windows*, or
+  `sounds-good apo uninstall`), which puts back the devices' effects as they were, and please
+  report it with the diagnostics.
+- **No sound, "nothing playing" (Windows, cable).** Windows is not playing to the cable: check
+  that *CABLE Input* is the default output. Or the program may not listen to the cable: *Settings ›
   Privacy & security › Microphone › Let desktop apps access your microphone* must be on, because
   to Windows the cable's recording end is a microphone.
-- **Echo or doubled sound (Windows).** "Listen to this device" is switched on for the cable in the
-  Windows recording settings. Switch it off; Sounds Good does that job.
+- **Echo or doubled sound (Windows, cable).** "Listen to this device" is switched on for the cable
+  in the Windows recording settings. Switch it off; Sounds Good does that job.
 - **Crackling on the two-device route.** Raise *Safety buffer* under *Devices and routing* a
   little. The status line counts dropouts.
 - **Linux without PipeWire.** Choose the *Between two devices* route and capture from the monitor
@@ -395,8 +467,17 @@ crates/dsp   the signal processing: no dependencies, no unsafe code, no allocati
   speech/               the speech detector: Silero VAD's network in plain Rust, and its weights
   dialogue.rs           dialogue enhancement
   leveler.rs, compressor.rs, limiter.rs, surround.rs
+crates/link  what the window and the Windows audio engine component share: the layout of the
+             shared file (settings, heartbeat, a slot of meters per device) and the processing
+             as the component runs it
+crates/apo   Windows: the audio processing object, a DLL that Windows' audio engine loads
+  object.rs             the COM object: format negotiation, processing, hosting the device's own effect
+  hosted.rs             the device's own effect, run after ours
 crates/app   routing, settings, command line and window
   profiles.rs           automatic presets
+  apo/                  Windows: setting the component up on the output devices and removing it
+                        (plan.rs decides what to change in the registry, and is tested everywhere)
+  backend/apo.rs        Windows: the route inside the audio engine (settings out, meters in)
   backend/apps.rs       which apps are playing (Windows, macOS; PipeWire follows its own graph)
   backend/pipewire.rs   Linux: virtual sink and output stream driven in the same graph cycle
   backend/tap.rs        macOS: process tap and output device in one private aggregate device
@@ -410,12 +491,20 @@ crates/app   routing, settings, command line and window
 ```sh
 cargo test                        # unit tests
 cargo clippy --all-targets
+cargo build -p sounds-good-apo --profile apo   # Windows: the component, in target/apo/
 tests/e2e/linux-pipewire.sh       # Linux end-to-end test (needs pipewire, wireplumber, pipewire-pulse)
 tests/e2e/linux-background.sh     # Linux: window, panel icon and background (also needs xvfb, openbox, wmctrl, xdotool)
 tests/e2e/macos-tap.sh            # macOS; changes system settings, for throw-away machines only
 tests/e2e/windows-cable.sh        # Windows with VB-CABLE as the default output, in Git Bash
+tests/e2e/windows-apo.sh          # the same, for the audio engine route; as administrator, changes system settings
 tests/e2e/loop-delay.sh           # the delay of the two-device route, on any system
 ```
+
+The Windows component has a build profile of its own, `apo`, in which a panic can be caught (the
+release profile aborts on one): whatever goes wrong inside it must not take Windows' audio engine
+down, so each of its entry points catches failures and passes the sound through. Built any other
+way it refuses to compile. The program looks for it next to itself, or in `target/apo/` when run
+from `target/release/`.
 
 The speech detector's weights (`crates/dsp/src/speech/silero_vad_16k.bin`) and the reference
 output its test compares against are made from the released model with

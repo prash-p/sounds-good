@@ -35,6 +35,7 @@ body:
       options:
         - "macOS: system audio tap (nothing installed)"
         - "macOS: through BlackHole"
+        - "Windows: inside the audio engine (nothing else installed)"
         - "Windows: through VB-CABLE"
         - "Linux: PipeWire virtual device"
         - Something else (say below)
@@ -57,6 +58,7 @@ body:
         - label: The volume keys work as a volume control
         - label: Lips and sound match in a video
         - label: Switching the output device (plugging in headphones, say) works
+        - label: "Windows: setting it up (and removing it) under Devices and routing worked"
         - label: It keeps working after sleep and wake
         - label: Quitting brings the normal sound back
   - type: dropdown

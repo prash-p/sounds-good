@@ -97,14 +97,11 @@ fn automatic() -> Route {
 /// devices instead, which keeps working as it did.
 #[cfg(windows)]
 fn automatic() -> Route {
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use crate::apo::system;
 
-    // Asked for on every frame of the window; looked up once a second.
-    static LAST: Mutex<Option<(Instant, Route)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = AUTOMATIC.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, route)) = *last {
         if at.elapsed() < Duration::from_secs(1) {
             return route;
@@ -148,6 +145,18 @@ fn automatic() -> Route {
     };
     *last = Some((Instant::now(), route));
     route
+}
+
+/// The last choice of [`automatic`] and when it was made. It is asked for
+/// on every frame of the window, and looked up once a second.
+#[cfg(windows)]
+static AUTOMATIC: std::sync::Mutex<Option<(std::time::Instant, Route)>> = std::sync::Mutex::new(None);
+
+/// Makes [`Route::Auto`] look again at what is set up, at once: after the
+/// audio engine route was set up or removed.
+#[cfg(windows)]
+pub fn forget_automatic() {
+    *AUTOMATIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Lists the devices relevant to a route.
