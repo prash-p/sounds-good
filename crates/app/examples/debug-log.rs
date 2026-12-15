@@ -4,7 +4,6 @@
 //! component, which logs there, without a debugger.
 //!
 //! Usage: debug-log SECONDS [TEXT]   (only the lines that contain TEXT)
-//!        debug-log --say TEXT        (writes TEXT there, to check)
 //!
 //! Needs administrator rights, to listen in the global namespace, where the
 //! audio engine's service writes. Only one such listener can run at a time
@@ -39,16 +38,6 @@ fn main() -> anyhow::Result<()> {
     const BUFFER_SIZE: usize = 4096;
 
     let args: Vec<String> = std::env::args().collect();
-    if let [_, say, text] = args.as_slice() {
-        if say == "--say" {
-            let wide: Vec<u16> = format!("{text}\n").encode_utf16().chain([0]).collect();
-            // SAFETY: a NUL-terminated string.
-            unsafe {
-                windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(windows::core::PCWSTR(wide.as_ptr()))
-            };
-            return Ok(());
-        }
-    }
     let (seconds, filter) = match args.as_slice() {
         [_, seconds] => (seconds, None),
         [_, seconds, filter] => (seconds, Some(filter.as_str())),

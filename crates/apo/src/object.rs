@@ -180,6 +180,7 @@ impl Apo {
             IAudioSystemEffects::IID | IAudioSystemEffects2::IID => EFFECTS,
             IAudioProcessingObjectNotifications::IID => NOTIFICATIONS,
             _ => {
+                debug_log(&format!("has no interface {iid:?}"));
                 // SAFETY: checked for null by the caller.
                 unsafe { *out = std::ptr::null_mut() };
                 return E_NOINTERFACE;
@@ -227,12 +228,21 @@ impl Apo {
     fn initialize(&self, data: *const u8, size: u32) -> HRESULT {
         let mut setup = self.setup();
         if setup.initialized {
+            debug_log("initialized twice");
             return APOERR_ALREADY_INITIALIZED;
         }
         // SAFETY: as the audio engine passed it.
         let info = match unsafe { read_init(data, size) } {
             Ok(info) => info,
-            Err(hr) => return hr,
+            Err(hr) => {
+                // SAFETY: as the audio engine passed it, when there are
+                // four bytes.
+                let said = (!data.is_null() && size >= 4).then(|| unsafe { (data as *const u32).read_unaligned() });
+                debug_log(&format!(
+                    "could not initialize: {hr:?}, given {size} bytes at {data:?}, which say they are {said:?}"
+                ));
+                return hr;
+            }
         };
         setup.key = info.endpoint_id.as_deref().map_or(0, endpoint_key);
         // SAFETY: `read_init` checked that `size` bytes are there.

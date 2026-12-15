@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn nothing_to_do_once_the_default_device_is_set_up() {
         let s = status(vec![
-            device("Speakers", true, Some(Placement::Endpoint)),
+            device("Speakers", true, Some(Placement::Mode)),
             device("Headphones", false, None),
         ]);
         assert_eq!(need(&s, None), Need::Nothing);
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn what_went_wrong_on_a_device_is_said() {
-        let mut d = device("Speakers", true, Some(Placement::Endpoint));
+        let mut d = device("Speakers", true, Some(Placement::Mode));
         d.enhancements_off = true;
         assert!(!d.is_ready());
         assert!(matches!(need(&status(vec![d.clone()]), None),
@@ -228,7 +228,7 @@ mod tests {
     fn a_cable_as_default_output_is_pointed_out() {
         let s = status(vec![
             device("CABLE Input (VB-Audio Virtual Cable)", true, None),
-            device("Speakers", false, Some(Placement::Endpoint)),
+            device("Speakers", false, Some(Placement::Mode)),
         ]);
         assert_eq!(
             need(&s, None),
@@ -240,7 +240,7 @@ mod tests {
         let s = status(vec![device(
             "CABLE Input (VB-Audio Virtual Cable)",
             true,
-            Some(Placement::Endpoint),
+            Some(Placement::Mode),
         )]);
         assert_eq!(need(&s, None), Need::Nothing);
     }

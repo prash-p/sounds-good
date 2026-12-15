@@ -122,7 +122,7 @@ diagnose() {
     echo "-- Windows' audio settings"
     reg query "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio" /s 2>&1 | tr -d '\r' | grep -v "^$" | sed 's/^/    /'
     echo "-- the cable's properties"
-    reg query "$KEY\\Properties" 2>&1 | tr -d '\r' | grep -v "^$" | sed 's/^/    /'
+    reg query "$KEY\\Properties" 2>&1 | tr -d '\r' | grep -av "^$" | sed 's/^/    /'
     echo "-- Windows' audio event logs"
     wevtutil el 2>/dev/null | tr -d '\r' | grep -i audio | while read -r log; do
         events=$(wevtutil qe "$log" //c:15 //rd:true //f:text 2>/dev/null | tr -d '\r' | grep -v "^$")
@@ -151,34 +151,28 @@ loads() { # loads WHAT: plays the tone processed, and says whether the audio eng
     fi
 }
 
-# Other ways the component could be set up on the cable, one after another,
-# each undone before the next, for when the way it is set up did not load.
+# Other places the component could take on the cable, one after another,
+# each undone before the next, for when the place it was set up in did not
+# load it. What it logs meanwhile shows how far each got.
 experiments() {
-    local audio="HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio"
     local fx="{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}" modes="{d3993a3f-99c2-4402-b5ec-a92a0367664b}"
     local ours="{545AEFC6-2740-41FE-986F-B67FDB4C5275}" default="{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"
     echo "== experiments: what makes the audio engine load the component"
-    if ! reg query "$audio" /v DisableProtectedAudioDG > /dev/null 2>&1; then
-        reg add "$audio" /v DisableProtectedAudioDG /t REG_DWORD /d 1 /f > /dev/null
-        restart_audio
-        loads "with DisableProtectedAudioDG=1"
-        reg delete "$audio" /v DisableProtectedAudioDG /f > /dev/null
-    fi
+    fx -Name "$fx,7" -Text "$ours" && fx -Name "$modes,7" -List "$default"
+    restart_audio
+    loads "also as the final effect (EFX)"
+    fx -Name "$fx,7" -Delete; fx -Name "$modes,7" -Delete
     fx -Name "$fx,5" -Text "$ours" && fx -Name "$modes,5" -List "$default"
     restart_audio
     loads "also as the stream effect (SFX)"
     fx -Name "$fx,5" -Delete; fx -Name "$modes,5" -Delete
-    fx -Name "$fx,15" -List "$ours"
-    restart_audio
-    loads "also in the Windows 11 list of final effects"
-    fx -Name "$fx,15" -Delete
     # The older model, which Windows reads only without the newer values.
-    fx -Name "$fx,7" -Delete; fx -Name "$modes,7" -Delete
+    fx -Name "$fx,6" -Delete; fx -Name "$modes,6" -Delete
     fx -Name "$fx,2" -Text "$ours"
     restart_audio
-    loads "after the mix only, in the older model (GFX)"
+    loads "after the mix in the older model only (GFX)"
     fx -Name "$fx,2" -Delete
-    fx -Name "$fx,7" -Text "$ours"; fx -Name "$modes,7" -List "$default"
+    fx -Name "$fx,6" -Text "$ours"; fx -Name "$modes,6" -List "$default"
     restart_audio
     echo "the cable's effects, as set up again:"
     effects | sed 's/^/    /'
@@ -204,8 +198,6 @@ echo "== setting up on the cable"
 # What the component logs from here on.
 "$DEBUG_LOG" 600 "Sounds Good APO" > "$WORK/apo.log" 2>&1 &
 LOGGER=$!
-sleep 1
-"$DEBUG_LOG" --say "Sounds Good APO: (the log is captured)"
 echo "audio services before: $(services)"
 "$BIN" apo install --device "$PLAYBACK_ID" | tee "$WORK/install.log" || fail "setting up on the cable failed"
 "$BIN" apo status | tee "$WORK/status.txt"
@@ -263,8 +255,7 @@ fi
 kill "$LOGGER" 2>/dev/null || MSYS2_ARG_CONV_EXCL='*' taskkill /f /im debug-log.exe > /dev/null 2>&1
 wait "$LOGGER" 2>/dev/null
 echo "== what the component logged"
-grep -v "(the log is captured)" "$WORK/apo.log" | sed 's/^/    /'
-grep -q "(the log is captured)" "$WORK/apo.log" || echo "    (the capture itself did not work)"
+if [ -s "$WORK/apo.log" ]; then sed 's/^/    /' "$WORK/apo.log"; else echo "    (nothing)"; fi
 echo "the cable's effects now:"
 effects | sed 's/^/    /'
 
