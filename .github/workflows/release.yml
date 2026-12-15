@@ -81,7 +81,12 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked
-          ./target/release/sounds-good.exe --version
+          # The component Windows' audio engine loads, which the program sets
+          # up from the same folder.
+          cargo build -p sounds-good-apo --profile apo --locked
+          mkdir -p target/windows
+          cp target/release/sounds-good.exe target/apo/sounds_good_apo.dll target/windows/
+          ./target/windows/sounds-good.exe --version
 
       - name: Upload the unsigned program for signing (Windows)
         id: unsigned
@@ -89,7 +94,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: unsigned-${{ env.STEM }}
-          path: target/release/sounds-good.exe
+          path: target/windows/
           if-no-files-found: error
       - name: Sign (Windows, SignPath)
         if: matrix.kind == 'windows' && env.SIGNPATH_SIGNING == 'true'
@@ -108,11 +113,13 @@ jobs:
         if: matrix.kind == 'windows' && env.SIGNPATH_SIGNING == 'true'
         shell: pwsh
         run: |
-          Copy-Item signed/sounds-good.exe target/release/sounds-good.exe -Force
-          $signature = Get-AuthenticodeSignature target/release/sounds-good.exe
-          $signature | Format-List Status, StatusMessage, SignerCertificate
-          if ($signature.Status -ne 'Valid') { throw "the program is not validly signed" }
-          ./target/release/sounds-good.exe --version
+          foreach ($file in 'sounds-good.exe', 'sounds_good_apo.dll') {
+            Copy-Item "signed/$file" "target/windows/$file" -Force
+            $signature = Get-AuthenticodeSignature "target/windows/$file"
+            $signature | Format-List Path, Status, StatusMessage, SignerCertificate
+            if ($signature.Status -ne 'Valid') { throw "$file is not validly signed" }
+          }
+          ./target/windows/sounds-good.exe --version
       - name: Package (Windows)
         if: matrix.kind == 'windows'
         shell: bash
@@ -121,7 +128,8 @@ jobs:
             echo "::notice::The Windows program is not signed: SIGNPATH_API_TOKEN or SIGNPATH_ORGANIZATION_ID is not set (docs/signing.md)."
           fi
           mkdir "$STEM"
-          cp target/release/sounds-good.exe README.md LICENSE THIRD-PARTY-NOTICES.md "$STEM/"
+          cp target/windows/sounds-good.exe target/windows/sounds_good_apo.dll \
+            README.md LICENSE THIRD-PARTY-NOTICES.md "$STEM/"
           7z a -tzip "$STEM.zip" "$STEM" > /dev/null
           echo "FILE=$STEM.zip" >> "$GITHUB_ENV"
 

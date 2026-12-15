@@ -98,10 +98,16 @@ jobs:
         run: |
           cargo build --release --examples
           tests/e2e/windows-cable.sh
+      - name: End-to-end test of the route inside the audio engine
+        if: steps.cable.outcome == 'success'
+        shell: bash
+        run: tests/e2e/windows-apo.sh
       - uses: actions/upload-artifact@v4
         with:
           name: sounds-good-windows-x86_64
-          path: target/release/sounds-good.exe
+          path: |
+            target/release/sounds-good.exe
+            target/apo/sounds_good_apo.dll
           if-no-files-found: error
 
   macos:

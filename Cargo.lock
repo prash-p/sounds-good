@@ -3307,6 +3307,7 @@ dependencies = [
  "sounds-good-link",
  "windows",
  "windows-core",
+ "winresource",
 ]
 
 [[package]]
