@@ -38,18 +38,6 @@ compile_error!(
      through instead of taking down the audio engine"
 );
 
-/// The name the audio engine shows for the APO.
-pub const FRIENDLY_NAME: &str = "Sounds Good";
-
-/// Its copyright line.
-pub const COPYRIGHT: &str = "Sounds Good contributors, MIT License";
-
-/// The major and minor version, from the crate's.
-pub fn version() -> (u32, u32) {
-    let mut parts = env!("CARGO_PKG_VERSION").split('.').map(|p| p.parse().unwrap_or(0));
-    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
-}
-
 #[cfg(windows)]
 pub use exports::{DllCanUnloadNow, DllGetClassObject};
 

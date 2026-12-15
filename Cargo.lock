@@ -3292,6 +3292,7 @@ dependencies = [
  "rtrb",
  "serde",
  "sounds-good-dsp",
+ "sounds-good-link",
  "toml",
  "tray-icon",
  "windows",

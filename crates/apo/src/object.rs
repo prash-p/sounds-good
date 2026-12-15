@@ -742,12 +742,12 @@ pub(crate) fn registration(flags: i32) -> APO_REG_PROPERTIES {
         }
         out
     }
-    let (major, minor) = crate::version();
+    let (major, minor) = sounds_good_link::apo_version();
     APO_REG_PROPERTIES {
         clsid: GUID::from_u128(APO_CLSID),
         Flags: windows::Win32::Media::Audio::Apo::APO_FLAG(flags),
-        szFriendlyName: text(crate::FRIENDLY_NAME),
-        szCopyrightInfo: text(crate::COPYRIGHT),
+        szFriendlyName: text(sounds_good_link::APO_NAME),
+        szCopyrightInfo: text(sounds_good_link::APO_COPYRIGHT),
         u32MajorVersion: major,
         u32MinorVersion: minor,
         u32MinInputConnections: 1,
