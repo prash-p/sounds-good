@@ -3,6 +3,7 @@ import '@fontsource-variable/geist-mono';
 import React, {useEffect, useState} from 'react';
 import {CalculateMetadataFunction, Composition, continueRender, delayRender} from 'remotion';
 import {Hero, HERO_LENGTH} from './Hero';
+import {Promo, PROMO_LENGTH} from './Promo';
 import {Tour, TOUR_LENGTH} from './Tour';
 
 /** Holds the render until the typefaces are loaded. */
@@ -54,6 +55,16 @@ export const Root: React.FC = () => (
       durationInFrames={1}
       defaultProps={{fps: 12}}
       calculateMetadata={metadata(TOUR_LENGTH)}
+    />
+    <Composition
+      id="Promo"
+      component={withFonts(Promo)}
+      width={1920}
+      height={1080}
+      fps={30}
+      durationInFrames={1}
+      defaultProps={{fps: 30}}
+      calculateMetadata={metadata(PROMO_LENGTH)}
     />
   </>
 );

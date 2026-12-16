@@ -1,40 +1,54 @@
 import React from 'react';
-import {Img, OffthreadVideo, Sequence, staticFile, useVideoConfig} from 'remotion';
+import {Freeze, OffthreadVideo, staticFile, useCurrentFrame, useVideoConfig} from 'remotion';
 import {D} from './data';
 import {C, FONT, MONO, SIZE} from './theme';
-import {useT} from './ui';
 
 export const FILM_ASPECT = 800 / 1920;
 
+/** A number in -1..1 that changes every frame, the same on every render. */
+const jitter = (n: number) => {
+  const x = Math.sin(n * 12.9898) * 43758.5453;
+  return 2 * (x - Math.floor(x)) - 1;
+};
+
 /**
- * The hero's film clip (the whisper, then the gunfight), with subtitles.
- * `start`: the time on the enclosing Sequence's clock at which it plays. Before
- * that it shows its first frame, after it its last.
+ * The hero's film clip (the whisper, then the gunfight), with subtitles,
+ * showing the frame at clip time `ct` (seconds): a scene drives it, so it can
+ * play, hold or run backwards. `hit` (0-1) shakes the picture, for the blast.
  */
-export const Film: React.FC<{left: number; top: number; width: number; start: number}> = ({left, top, width, start}) => {
+export const Film: React.FC<{left: number; top: number; width: number; ct: number; hit?: number; radius?: number}> = ({
+  left,
+  top,
+  width,
+  ct,
+  hit = 0,
+  radius = 0,
+}) => {
   const {fps} = useVideoConfig();
-  const ct = useT() - start;
+  const n = useCurrentFrame();
   const height = width * FILM_ASPECT;
-  const len = D.hero.clipLen;
-  const sub = D.hero.subtitles.find(([a, b]) => ct >= a && ct < b);
+  const c = Math.max(0, Math.min(D.hero.clipLen - 1 / 24, ct));
+  const sub = D.hero.subtitles.find(([a, b]) => c >= a && c < b);
   const fill = {position: 'absolute', left: 0, top: 0, width, height} as const;
+  // The picture is enlarged a little while it shakes, so its edges stay out of view.
+  const shake = `translate(${hit * 16 * jitter(n)}px, ${hit * 10 * jitter(n + 101)}px) scale(${1 + 0.045 * hit})`;
   return (
-    <div style={{position: 'absolute', left, top, width, height, borderRadius: 10, overflow: 'hidden', background: '#000'}}>
-      {ct < 0 && <Img src={staticFile('film_first.jpg')} style={fill} />}
-      {ct >= len - 1 / fps && <Img src={staticFile('film_last.jpg')} style={fill} />}
-      <Sequence from={Math.round(start * fps)} durationInFrames={Math.floor(len * fps)} layout="none">
-        <OffthreadVideo src={staticFile('film.mp4')} muted style={fill} />
-      </Sequence>
+    <div style={{position: 'absolute', left, top, width, height, borderRadius: radius, overflow: 'hidden', background: '#000'}}>
+      <div style={{...fill, transform: shake}}>
+        <Freeze frame={Math.round(c * fps)}>
+          <OffthreadVideo src={staticFile('film.mp4')} muted style={fill} />
+        </Freeze>
+      </div>
       {sub && (
         <div
           style={{
             position: 'absolute',
-            bottom: height * 0.07,
+            bottom: height * 0.075,
             width: '100%',
             textAlign: 'center',
             fontFamily: FONT,
             fontWeight: 500,
-            fontSize: Math.round(width * 0.036),
+            fontSize: Math.round(width * 0.028),
             color: '#fff',
             textShadow: '0 1px 6px rgba(0,0,0,0.9)',
           }}

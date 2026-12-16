@@ -30,15 +30,16 @@ export const Shown: React.FC<{upto: number; children: React.ReactNode}> = ({upto
 const useShownUpto = () => useContext(ShownCtx);
 
 /** Fades in with a small rise at `at`, and out at `out`. */
-export const Reveal: React.FC<{at: number; out?: number; dy?: number; style?: React.CSSProperties; children: React.ReactNode}> = ({
+export const Reveal: React.FC<{at: number; out?: number; dy?: number; dur?: number; style?: React.CSSProperties; children: React.ReactNode}> = ({
   at,
   out,
   dy = 14,
+  dur = 0.7,
   style,
   children,
 }) => {
   const t = useT();
-  const p = at <= useShownUpto() ? 1 : ramp(t, at, at + 0.7);
+  const p = at <= useShownUpto() ? 1 : ramp(t, at, at + dur);
   const o = out !== undefined ? 1 - ramp(t, out, out + 0.35, easeInOut) : 1;
   return <div style={{opacity: Math.min(p, o), transform: `translateY(${(1 - p) * dy}px)`, ...style}}>{children}</div>;
 };

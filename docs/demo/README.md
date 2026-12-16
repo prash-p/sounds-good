@@ -1,7 +1,8 @@
-# The README's animations
+# The README's animations, and the promo
 
-[`docs/demo.webp`](../demo.webp) (about 18 s, at the top of the README) and
-[`docs/tour.webp`](../tour.webp) (about 50 s, further down) are made entirely by
+[`docs/demo.webp`](../demo.webp) (about 13 s, at the top of the README),
+[`docs/tour.webp`](../tour.webp) (about 50 s, further down) and a promo video
+with sound (`cache/sounds-good.mp4`, about 40 s, not committed) are made entirely by
 the code here. The real app is filmed in a private, headless Linux desktop
 while a film plays through it. The animation around it is
 [Remotion](https://www.remotion.dev) (React). Every word on screen and every
@@ -17,9 +18,10 @@ python3 make.py all      # everything, from nothing: about 15 minutes
 | To change                                    | Edit                                          | Then run                                  |
 |----------------------------------------------|-----------------------------------------------|-------------------------------------------|
 | Any word on screen                           | `video/src/content.ts`                        | `make.py render encode`                   |
-| Timing, layout, camera moves                 | `video/src/Hero.tsx`, `video/src/Tour.tsx`    | `make.py render encode`                   |
+| Timing, layout, camera moves                 | `video/src/Hero.tsx`, `Tour.tsx`, `Promo.tsx` | `make.py render encode`                   |
+| The opening: film, meters, the blast, result | `video/src/opening.tsx` (hero and promo)      | `make.py render encode`                   |
 | Colours, typefaces, text sizes               | `video/src/theme.ts`                          | `make.py render encode`                   |
-| Size, frame rate, quality of the WebP files  | `OUTPUTS` in `make.py`                        | `make.py render encode`                   |
+| Size, frame rate, quality of each output     | `OUTPUTS` in `make.py`                        | `make.py render encode`                   |
 | What the app does in a take (clicks, scrolls) | `TAKES` in `takes.py`                        | `make.py takes --only NAME prepare render encode` |
 | The app itself (a new version)               | the app's code                                | `make.py takes prepare render encode`     |
 | Which moments of the film the hero plays     | `HERO` in `make.py`                           | `make.py takes --only hero prepare render encode` |
@@ -28,8 +30,15 @@ python3 make.py all      # everything, from nothing: about 15 minutes
 top-level README quotes them, so update it when they change.
 
 To try changes to the animation live, run `python3 make.py studio`. It opens
-Remotion's editor in a browser, which reloads on every save. Add `--only hero`
-or `--only tour` to `render` or `encode` to do just one of them.
+Remotion's editor in a browser, which reloads on every save. Add `--only hero`,
+`--only tour` or `--only promo` to `render` or `encode` to do just one of them.
+
+The promo plays the opening twice with sound: first the film as released, then,
+after the app's switch flips on, what the app played. Then come a few seconds
+of each feature, with what the app played during that take. It is kept under
+10 MB (`crf` in `OUTPUTS`), the largest video GitHub takes on a free plan. Drop
+it into an issue or into the README in GitHub's web editor to get a player with
+sound.
 
 `npm run check` in `video/` type-checks the animations' code.
 
@@ -53,12 +62,13 @@ none of which is committed, and the next step starts from them.
    app's processed output are recorded.
 3. **prepare** cuts the hero's film clip and converts the takes for the
    animation. It measures the loudness of the clip as released and as the app
-   played it (EBU R128: short-term loudness for the chart, integrated loudness
+   played it (EBU R128: momentary loudness for the meters, integrated loudness
    of the whisper and of the gunfight for the "+19 dB" and "+6 dB"), aligns
    the two recordings by cross-correlation, and writes it all to
-   `video/src/data.gen.json`.
+   `video/src/data.gen.json`. It also cuts the sound for the promo: the clip as
+   released and as the app played it, and what the app played in each take.
 4. **render** draws every frame with Remotion (`video/`) at the size and frame
-   rate in `OUTPUTS`.
+   rate in `OUTPUTS`. The promo is rendered straight to an MP4 with its sound.
 5. **encode** makes the animated WebP files in `docs/` with `webpanim.py`.
    Unlike `img2webp`, it never lets slow changes such as fades leave stale
    patches behind; see its docstring.
@@ -88,10 +98,12 @@ none of which is committed, and the next step starts from them.
 - `stage.py`: the headless desktop, and the mouse and keyboard.
 - `takes.py`: what the app does, and hears, in each take.
 - `webpanim.py`: the WebP encoder.
-- `video/src/`: the animations. `Hero.tsx` and `Tour.tsx` are the two
-  compositions; `content.ts` holds the words; `theme.ts` the look;
+- `video/src/`: the animations. `Hero.tsx`, `Tour.tsx` and `Promo.tsx` are the
+  three compositions; `content.ts` holds the words; `theme.ts` the look;
   `app.tsx` shows a take with a camera, spotlights and a drawn pointer that
-  replays the take's clicks; `film.tsx` the film clip; `chart.tsx` the loudness chart.
+  replays the take's clicks; `film.tsx` the film clip, at any moment and
+  shaken by the blast; `opening.tsx` the line above the film, the loudness
+  meters, the app's switch and the jumps in loudness.
 
 The film is *Tears of Steel*, (CC) Blender Foundation | mango.blender.org,
 under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). Remotion has
