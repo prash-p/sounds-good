@@ -1,0 +1,6 @@
+# Made by make.py; none of it is needed to edit the animations' code.
+/cache/
+/video/node_modules/
+/video/public/
+/video/src/data.gen.json
+__pycache__/

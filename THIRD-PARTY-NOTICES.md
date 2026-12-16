@@ -1,11 +1,14 @@
 # Third-party notices
 
-## Demo animation
+## Demo animations
 
-The demo animation (`docs/demo.webp`) is not part of the program. It shows excerpts of the film
+The demo animations (`docs/demo.webp`, `docs/tour.webp`) and the code that makes them
+(`docs/demo/`) are not part of the program. They show excerpts of the film
 *Tears of Steel*, (CC) Blender Foundation | [mango.blender.org](https://mango.blender.org),
 licensed under [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/).
-The excerpts are shortened and shown both as released and as processed by Sounds Good.
+The excerpts are shortened and shown both as released and as processed by Sounds Good, and their
+sound is played through Sounds Good while the app is filmed. The text in the animations is set in
+[Geist](https://vercel.com/font) (SIL Open Font License 1.1).
 
 ## In the program
 
