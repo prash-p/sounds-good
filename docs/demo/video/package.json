@@ -1,0 +1,22 @@
+{
+  "name": "sounds-good-demo",
+  "private": true,
+  "version": "0.0.0",
+  "description": "The animations in the README, made with Remotion. Run them through ../make.py.",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "check": "tsc -p ."
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^5.3.1",
+    "@remotion/cli": "4.0.550",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "4.0.550"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "typescript": "^5.9.3"
+  }
+}

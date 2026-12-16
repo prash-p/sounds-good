@@ -1,6 +1,6 @@
 # Sounds Good
 
-<img src="docs/demo.webp" width="100%" alt="Demo: a film's whispered dialogue is followed by a gunfight 22 dB louder. With Sounds Good running, the app's loudness graph and meters show the dialogue lifted and the gunfight turned down, and the jump shrinks to 7 dB. Then the presets, fine tuning, automatic presets and surround settings">
+<img src="docs/demo.webp" width="100%" alt="Demo: a film's whispered dialogue, then a gunfight that is 19 dB louder. Sounds Good runs beside it, and a chart of the film's loudness as released and through Sounds Good shows the dialogue lifted and the gunfight turned down: the jump shrinks to 6 dB.">
 
 <sub>Film: <i>Tears of Steel</i>, (CC) Blender Foundation, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</sub>
 
@@ -12,7 +12,7 @@ It works on the sound of the whole system (browser, video player, games, anythin
 processing itself delays the sound by 1.5 ms. On Linux and Windows that is all there is; on macOS
 the operating system adds a good deal more on the way through, see [Delay](#delay).
 
-<img src="docs/screenshot.png" width="330" alt="The Sounds Good window during a film: an on/off switch, four presets, a graph of loudness before and after, and meters for the dialogue boost, leveler, compressor and limiter">
+<img src="docs/tour.webp" width="100%" alt="A tour of the app: clicking through the four presets, raising the dialogue boost under Fine tuning, rules that pick a preset by output device, app and time of day, the surround sound setting on Linux, the stages the sound goes through, and the systems it runs on.">
 
 ## What it does to the sound
 
@@ -542,6 +542,8 @@ crates/app   routing, settings, command line and window
   background.rs, tray.rs, login.rs
                         running without the window: one copy at a time, the icon and its menu,
                         starting at login
+docs/demo    the animations at the top of this page: films the real app headless, animates
+             with Remotion, encodes to WebP (python3 docs/demo/make.py all; see its README)
 ```
 
 ```sh
