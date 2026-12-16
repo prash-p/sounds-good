@@ -46,16 +46,25 @@ pub fn list_devices() -> Result<DeviceList> {
     })
 }
 
+/// What the status says while the APO is not set up.
+const NOT_SET_UP: &str = "Not set up in Windows' audio engine yet";
+/// What it says while the APO set up cannot be used.
+const SET_UP_AGAIN: &str = "The part in Windows' audio engine needs setting up again";
+
+/// Whether a status message is one of those that setting up deals with
+/// (which the window does when it opens).
+pub fn needs_setting_up(message: &str) -> bool {
+    message == NOT_SET_UP || message == SET_UP_AGAIN
+}
+
 /// Checks that the APO is set up, and of this version.
 fn check_installed() -> Result<()> {
     if let Some(problem) = system::architecture_problem() {
         return Err(NeedsUser(format!("Not available here: {problem}")).into());
     }
     match system::installed()? {
-        None => Err(NeedsUser("Not set up in Windows' audio engine yet".into()).into()),
-        Some(i) if i.link_version != LAYOUT_VERSION || !i.dll_present => {
-            Err(NeedsUser("The part in Windows' audio engine needs setting up again".into()).into())
-        }
+        None => Err(NeedsUser(NOT_SET_UP.into()).into()),
+        Some(i) if i.link_version != LAYOUT_VERSION || !i.dll_present => Err(NeedsUser(SET_UP_AGAIN.into()).into()),
         Some(_) => Ok(()),
     }
 }

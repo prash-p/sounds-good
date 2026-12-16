@@ -12,7 +12,11 @@
 //!    under `HKLM\SOFTWARE\Sounds Good\Apo\Endpoints`, for removal to put
 //!    back;
 //! 4. Windows' audio services are restarted around the changes, so that
-//!    they are read at once.
+//!    they are read at once;
+//! 5. the program is copied next to the DLL and listed in Settings › Apps ›
+//!    Installed apps, whose *Uninstall* runs it to take everything away
+//!    again ([`UNINSTALL_ARGS`]), even after the folder the program was
+//!    unpacked into is gone.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,7 +25,7 @@ use anyhow::{bail, Context, Result};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, ERROR_NOT_ALL_ASSIGNED, HANDLE, HLOCAL, LUID,
+    CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, ERROR_NOT_ALL_ASSIGNED, HANDLE, HLOCAL, HWND, LUID,
 };
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
@@ -55,7 +59,9 @@ use windows::Win32::UI::Shell::{
     FOLDERID_ProgramFiles, SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW, KNOWN_FOLDER_FLAG, SEE_MASK_NOASYNC,
     SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, SW_HIDE, SW_SHOWNORMAL,
+};
 
 use sounds_good_link::file::{data_dir, link_path, Mapping};
 use sounds_good_link::{
@@ -70,6 +76,17 @@ use crate::backend::looks_virtual;
 
 /// The DLL's file name, next to the program and once installed.
 pub const DLL_NAME: &str = "sounds_good_apo.dll";
+
+/// The program's file name once installed, next to the DLL.
+const EXE_NAME: &str = "sounds-good.exe";
+
+/// Where Settings › Apps › Installed apps finds the program.
+const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sounds Good";
+
+/// The installed program's arguments that take Sounds Good off the computer
+/// (`sounds-good uninstall`), and those that do it without a word.
+pub const UNINSTALL_ARGS: &str = "uninstall";
+const QUIET_UNINSTALL_ARGS: &str = "uninstall --quiet";
 
 const RENDER_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
 
@@ -307,6 +324,14 @@ pub fn report() -> String {
         }
         Err(e) => format!("Could not read where it stands: {e:#}\n"),
     };
+    let listed = Key::open(UNINSTALL_KEY)
+        .ok()
+        .flatten()
+        .and_then(|key| key.get_text("UninstallString").ok().flatten());
+    match listed {
+        Some(command) => text.push_str(&format!("In Settings › Apps › Installed apps, removed by: {command}\n")),
+        None => text.push_str("Not in Settings › Apps › Installed apps\n"),
+    }
     if let Some(problem) = architecture_problem() {
         text.push_str(&format!("Not available here: {problem}\n"));
     }
@@ -465,7 +490,7 @@ pub fn install(devices: &[String]) -> Result<String> {
     }
 
     let target = installed_dll_path()?;
-    let fresh_dll = !std::fs::read(&target).is_ok_and(|b| std::fs::read(&source).is_ok_and(|s| s == b));
+    let fresh_dll = !same_file_contents(&source, &target);
     let registered = installed()?.is_some_and(|i| i.is_current() && i.dll == target);
     let changes = plans.iter().any(|(_, plan, _)| !plan.changes.is_empty());
 
@@ -481,7 +506,7 @@ pub fn install(devices: &[String]) -> Result<String> {
     };
     let done = (|| -> Result<()> {
         if fresh_dll {
-            install_dll(&source, &target)?;
+            install_file(&source, &target)?;
             report.push(format!("Installed {}", target.display()));
         }
         register(&target)?;
@@ -496,7 +521,55 @@ pub fn install(devices: &[String]) -> Result<String> {
     if plans.is_empty() {
         report.push("No output device to set up.".into());
     }
+    // The sound goes through it by now: a failure here is worth saying, not
+    // undoing the rest for.
+    if let Err(e) = list_in_installed_apps(&target) {
+        report.push(format!("Could not list it in Settings › Apps: {e:#}"));
+    }
     Ok(report.join("\n"))
+}
+
+/// Copies this program next to the DLL, and lists it in Settings › Apps ›
+/// Installed apps, where *Uninstall* runs that copy.
+fn list_in_installed_apps(dll: &Path) -> Result<()> {
+    let dir = dll.parent().context("the DLL's folder")?;
+    let exe = dir.join(EXE_NAME);
+    let this = std::env::current_exe().context("finding this program")?;
+    if !same_file_contents(&this, &exe) {
+        install_file(&this, &exe)?;
+    }
+    let size_kb = [dll, exe.as_path()]
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum::<u64>()
+        / 1024;
+    let key = Key::create(UNINSTALL_KEY)?;
+    let program = exe.to_string_lossy();
+    key.set_text("DisplayName", APO_NAME)?;
+    key.set_text("DisplayVersion", env!("CARGO_PKG_VERSION"))?;
+    key.set_text("Publisher", "The Sounds Good authors")?;
+    key.set_text("Comments", "Evens out the volume of whatever the computer is playing")?;
+    key.set_text("URLInfoAbout", env!("CARGO_PKG_REPOSITORY"))?;
+    key.set_text("DisplayIcon", &format!("{program},0"))?;
+    key.set_text("InstallLocation", &dir.to_string_lossy())?;
+    key.set_text("UninstallString", &format!("\"{program}\" {UNINSTALL_ARGS}"))?;
+    key.set_text("QuietUninstallString", &format!("\"{program}\" {QUIET_UNINSTALL_ARGS}"))?;
+    key.set("NoModify", &RegValue::dword(1))?;
+    key.set("NoRepair", &RegValue::dword(1))?;
+    key.set(
+        "EstimatedSize",
+        &RegValue::dword(u32::try_from(size_kb).unwrap_or(u32::MAX)),
+    )?;
+    Ok(())
+}
+
+/// Whether two files exist and hold the same bytes.
+fn same_file_contents(a: &Path, b: &Path) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Records, then makes, the changes on one device.
@@ -627,6 +700,7 @@ pub fn uninstall(devices: &[String]) -> Result<String> {
         if everything {
             Key::delete_tree(&apo_key())?;
             Key::delete_tree(&clsid_key())?;
+            Key::delete_tree(UNINSTALL_KEY)?;
             let dll = installed()?.map(|i| i.dll);
             Key::delete_tree(REGISTRY_KEY)?;
             if let Some(parent) = Key::open(r"SOFTWARE\Sounds Good")? {
@@ -635,12 +709,22 @@ pub fn uninstall(devices: &[String]) -> Result<String> {
                     Key::delete_tree(r"SOFTWARE\Sounds Good")?;
                 }
             }
-            if let Some(dll) = dll {
-                remove_file(&dll);
-                if let Some(dir) = dll.parent() {
-                    let _ = std::fs::remove_dir(dir);
-                }
+            let dir = match &dll {
+                Some(dll) => dll.parent().map(Path::to_path_buf),
+                None => installed_dll_path()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf)),
+            };
+            if let Some(dll) = &dll {
+                remove_file(dll);
             }
+            if let Some(dir) = dir {
+                // The program copied there: running, when it is what
+                // Settings › Apps started to remove everything.
+                remove_file(&dir.join(EXE_NAME));
+                remove_dir(&dir);
+            }
+            remove_shared_folder();
             report.push("Removed the component from Windows".into());
         }
         Ok(())
@@ -798,22 +882,21 @@ fn installed_dll_path() -> Result<PathBuf> {
     Ok(program_files()?.join("Sounds Good").join(DLL_NAME))
 }
 
-/// Copies the DLL into its place. One the audio engine still holds (should
-/// it not have stopped) is moved aside, to be deleted when Windows next
-/// starts, since a DLL in use can be renamed but not overwritten.
-fn install_dll(source: &Path, target: &Path) -> Result<()> {
-    let dir = target.parent().context("the DLL's folder")?;
+/// Copies the DLL, or the program, into its place. One in use (a DLL the
+/// audio engine still holds, should it not have stopped; the program, while
+/// it runs) is moved aside, to be deleted when Windows next starts, since a
+/// file in use can be renamed but not overwritten.
+fn install_file(source: &Path, target: &Path) -> Result<()> {
+    let dir = target.parent().context("the file's folder")?;
+    let name = target.file_name().context("the file's name")?.to_string_lossy();
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let bytes = std::fs::read(source).with_context(|| format!("reading {}", source.display()))?;
-    let fresh = dir.join(format!("{DLL_NAME}.new"));
+    let fresh = dir.join(format!("{name}.new"));
     std::fs::write(&fresh, &bytes).with_context(|| format!("writing {}", fresh.display()))?;
     if target.exists() && std::fs::remove_file(target).is_err() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        let aside = dir.join(format!("{DLL_NAME}.{stamp}.old"));
+        let aside = aside(target);
         std::fs::rename(target, &aside).with_context(|| format!("moving {} aside", target.display()))?;
-        remove_file(&aside);
+        delete_at_restart(&aside);
     }
     std::fs::rename(&fresh, target).with_context(|| format!("putting {} in place", target.display()))?;
     // What earlier updates moved aside.
@@ -827,14 +910,56 @@ fn install_dll(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Deletes a file now, or, if it is in use, when Windows next starts.
+/// Deletes a file now, or, if it is in use, moves it aside and deletes it
+/// when Windows next starts. (Moved aside, so that a file put in its place
+/// before then stays.)
 fn remove_file(path: &Path) {
     if std::fs::remove_file(path).is_ok() || !path.exists() {
         return;
     }
+    let aside = aside(path);
+    let doomed = if std::fs::rename(path, &aside).is_ok() {
+        aside
+    } else {
+        path.to_path_buf()
+    };
+    delete_at_restart(&doomed);
+}
+
+/// A name to move a file in use aside to: `{name}.{time}.old`.
+fn aside(path: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{stamp}.old"));
+    PathBuf::from(name)
+}
+
+/// Deletes an empty folder now, or, if files in use are still in it, when
+/// Windows next starts (if it is empty by then).
+fn remove_dir(dir: &Path) {
+    if std::fs::remove_dir(dir).is_err() && dir.exists() {
+        delete_at_restart(dir);
+    }
+}
+
+fn delete_at_restart(path: &Path) {
     let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
     // SAFETY: a NUL-terminated path.
     let _ = unsafe { MoveFileExW(PCWSTR(wide.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+}
+
+/// Takes away `C:\ProgramData\Sounds Good`, unless a window of Sounds Good
+/// still holds the shared file in it (it is then left as it is, for that
+/// window, and taken away by the next removal).
+pub fn remove_shared_folder() {
+    let (Ok(dir), Ok(file)) = (data_dir(), link_path()) else {
+        return;
+    };
+    if std::fs::remove_file(&file).is_ok() || !file.exists() {
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 /// Registers the DLL as a COM class and as an audio processing object.
@@ -1096,9 +1221,10 @@ impl Service {
 }
 
 /// Runs this program again with administrator rights (Windows asks the
-/// user), with these arguments and `--report FILE`, and waits for it.
-/// Returns whether it succeeded and what it reported.
-pub fn run_elevated(args: &[String]) -> Result<(bool, String)> {
+/// user, in front of `window` if given: a window handle, `HWND`), with
+/// these arguments and `--report FILE`, and waits for it. Returns whether
+/// it succeeded and what it reported.
+pub fn run_elevated(args: &[String], window: Option<isize>) -> Result<(bool, String)> {
     let exe = std::env::current_exe().context("finding this program")?;
     let report = std::env::temp_dir().join(format!(
         "sounds-good-setup-{}-{}.txt",
@@ -1121,6 +1247,7 @@ pub fn run_elevated(args: &[String]) -> Result<(bool, String)> {
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(parameters.as_ptr()),
         nShow: SW_HIDE.0,
+        hwnd: HWND(window.unwrap_or(0) as *mut std::ffi::c_void),
         ..Default::default()
     };
     // SAFETY: the strings outlive the call; the process handle is closed.
@@ -1140,6 +1267,22 @@ pub fn run_elevated(args: &[String]) -> Result<(bool, String)> {
     let text = std::fs::read_to_string(&report).unwrap_or_default();
     let _ = std::fs::remove_file(&report);
     Ok((code == 0, text.trim().to_string()))
+}
+
+/// Shows a message in a window of its own, and waits until it is closed.
+pub fn message(text: &str, error: bool) {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = APO_NAME.encode_utf16().chain([0]).collect();
+    let icon = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | icon | MB_SETFOREGROUND,
+        );
+    }
 }
 
 /// Quotes a command-line argument as programs read them on Windows.

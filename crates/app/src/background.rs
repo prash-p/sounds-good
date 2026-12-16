@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use sounds_good_dsp::Preset;
@@ -80,7 +80,7 @@ pub fn claim(remote: &Remote) -> Claim {
 }
 
 fn claim_at(address: &Path, remote: &Remote) -> Claim {
-    if imp::ask_to_show(address) {
+    if imp::ask(address, Request::Show) {
         return Claim::AlreadyRunning;
     }
     match imp::listen(address, remote.clone()) {
@@ -92,14 +92,55 @@ fn claim_at(address: &Path, remote: &Remote) -> Claim {
     }
 }
 
+/// Asks the running copy, if there is one, to quit, and waits (a few
+/// seconds at most) until it has. Whether one was running. Removing Sounds
+/// Good from the computer does this first.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn quit_running() -> bool {
+    let Some(address) = imp::address() else {
+        return false;
+    };
+    if !imp::ask(&address, Request::Quit) {
+        return false;
+    }
+    // Its address goes when it has finished.
+    let deadline = Instant::now() + QUIT_PATIENCE;
+    while address.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
 /// How long either side waits for the other.
 const PATIENCE: Duration = Duration::from_secs(2);
-const REQUEST: &str = "show";
+/// How long a copy asked to quit may take.
+const QUIT_PATIENCE: Duration = Duration::from_secs(5);
 const ANSWER: &str = "ok";
 
-/// Asks the copy at the other end of `stream` to show its window.
-fn request<S: Read + Write>(mut stream: S, key: &str) -> bool {
-    if writeln!(stream, "{key}{REQUEST}").is_err() {
+/// What a later launch asks of the running copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    /// Show the window: the program was opened again.
+    Show,
+    /// Quit: the program is being removed from the computer.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    Quit,
+}
+
+impl Request {
+    const ALL: [Request; 2] = [Request::Show, Request::Quit];
+
+    fn word(self) -> &'static str {
+        match self {
+            Request::Show => "show",
+            Request::Quit => "quit",
+        }
+    }
+}
+
+/// Asks the copy at the other end of `stream` for something.
+fn request<S: Read + Write>(mut stream: S, key: &str, what: Request) -> bool {
+    if writeln!(stream, "{key}{}", what.word()).is_err() {
         return false;
     }
     let mut answer = String::new();
@@ -112,11 +153,21 @@ fn serve<S: Read + Write>(mut stream: S, key: &str, remote: &Remote) {
     if BufReader::new(&mut stream).read_line(&mut line).is_err() {
         return;
     }
-    if line.trim_end() == format!("{key}{REQUEST}") {
-        log::info!("opened again; showing the window");
-        remote.send(Command::Show);
-        let _ = writeln!(stream, "{ANSWER}");
+    let line = line.trim_end();
+    let Some(what) = Request::ALL.into_iter().find(|r| line == format!("{key}{}", r.word())) else {
+        return;
+    };
+    match what {
+        Request::Show => {
+            log::info!("opened again; showing the window");
+            remote.send(Command::Show);
+        }
+        Request::Quit => {
+            log::info!("asked to quit: Sounds Good is being removed");
+            remote.send(Command::Quit);
+        }
     }
+    let _ = writeln!(stream, "{ANSWER}");
 }
 
 /// Where a running copy listens. Removed again when dropped.
@@ -146,13 +197,13 @@ mod imp {
         Some(dir.join("sounds-good.sock"))
     }
 
-    pub fn ask_to_show(address: &Path) -> bool {
+    pub fn ask(address: &Path, what: Request) -> bool {
         let Ok(stream) = UnixStream::connect(address) else {
             return false;
         };
         let _ = stream.set_read_timeout(Some(PATIENCE));
         let _ = stream.set_write_timeout(Some(PATIENCE));
-        request(stream, "")
+        request(stream, "", what)
     }
 
     pub fn listen(address: &Path, remote: Remote) -> std::io::Result<Listening> {
@@ -177,7 +228,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    pub use super::tcp::{address, ask_to_show, listen};
+    pub use super::tcp::{address, ask, listen};
 }
 
 /// Windows: a port on the loopback interface, written to a file in the
@@ -196,7 +247,7 @@ mod tcp {
         directories::ProjectDirs::from("", "", "sounds-good").map(|d| d.data_local_dir().join("instance"))
     }
 
-    pub fn ask_to_show(file: &Path) -> bool {
+    pub fn ask(file: &Path, what: Request) -> bool {
         let Ok(text) = std::fs::read_to_string(file) else {
             return false;
         };
@@ -210,7 +261,7 @@ mod tcp {
         };
         let _ = stream.set_read_timeout(Some(PATIENCE));
         let _ = stream.set_write_timeout(Some(PATIENCE));
-        request(stream, &format!("{key} "))
+        request(stream, &format!("{key} "), what)
     }
 
     pub fn listen(file: &Path, remote: Remote) -> std::io::Result<Listening> {
@@ -256,7 +307,7 @@ mod imp {
         None
     }
 
-    pub fn ask_to_show(_: &Path) -> bool {
+    pub fn ask(_: &Path, _: Request) -> bool {
         false
     }
 
@@ -339,7 +390,7 @@ mod tests {
         let Claim::First(Some(_listening)) = claim_at(&address, &remote) else {
             panic!("a dead socket should be replaced");
         };
-        assert!(imp::ask_to_show(&address));
+        assert!(imp::ask(&address, Request::Show));
         expect_show(&commands);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -350,19 +401,23 @@ mod tests {
         let file = dir.join("instance");
         let (remote, commands) = Remote::new();
         let listening = tcp::listen(&file, remote).unwrap();
-        assert!(tcp::ask_to_show(&file));
+        assert!(tcp::ask(&file, Request::Show));
         expect_show(&commands);
+        // Removing the program asks the running copy to quit.
+        assert!(tcp::ask(&file, Request::Quit));
+        assert_eq!(commands.recv_timeout(Duration::from_secs(2)), Ok(Command::Quit));
 
         // A wrong key is ignored.
         let text = std::fs::read_to_string(&file).unwrap();
         let port = text.split_whitespace().next().unwrap();
         std::fs::write(&file, format!("{port} 0123456789abcdef\n")).unwrap();
-        assert!(!tcp::ask_to_show(&file));
+        assert!(!tcp::ask(&file, Request::Show));
+        assert!(!tcp::ask(&file, Request::Quit));
         assert!(commands.recv_timeout(Duration::from_millis(200)).is_err());
 
         drop(listening);
         assert!(!file.exists());
-        assert!(!tcp::ask_to_show(&file));
+        assert!(!tcp::ask(&file, Request::Show));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -13,7 +13,10 @@
 #   engine's own process;
 # * `apo status` must say it plays and processes, with its delay, and the
 #   window must get its meters and the same delay;
-# * removing it must leave the device's effects as they were before.
+# * it must be listed in Settings › Apps › Installed apps, and the command
+#   listed there for removing it quietly must leave the device's effects as
+#   they were before, and nothing of Sounds Good behind (registry, Program
+#   Files, ProgramData, the listing itself).
 #
 # How the system volume and the processing combine is measured and
 # reported, not checked: it depends on the device. What the component logs
@@ -53,6 +56,8 @@ echo "the cable's playback end: $PLAYBACK_ID"
 GUID=${PLAYBACK_ID##*.}
 KEY="HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\$GUID"
 SYSFX="{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5"
+LISTING="HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sounds Good"
+INSTALLED="/c/Program Files/Sounds Good"
 
 reg() { # Git Bash would turn "/v" into a path
     MSYS2_ARG_CONV_EXCL='*' command reg "$@"
@@ -165,6 +170,16 @@ effects
 "$BIN" apo install --device "$PLAYBACK_ID" | tee "$WORK/again.log" || fail "setting up again failed"
 grep -q "already set up" "$WORK/again.log" || fail "setting up again did not notice"
 
+echo "== listed in Settings › Apps › Installed apps"
+reg query "$LISTING" 2>&1 | tr -d '\r' | grep -v '^$' | sed 's/^/    /'
+QUIET_REMOVAL=$(reg query "$LISTING" /v QuietUninstallString 2>/dev/null | tr -d '\r' \
+    | sed -n 's/^ *QuietUninstallString *REG_SZ *//p')
+[ -n "$QUIET_REMOVAL" ] || fail "it is not listed in Settings › Apps"
+reg query "$LISTING" /v UninstallString 2>/dev/null | grep -q 'sounds-good.exe" uninstall' \
+    || fail "the listing does not remove it with the program"
+[ -f "$INSTALLED/sounds-good.exe" ] || fail "the program was not copied next to the component"
+grep -q "^In Settings" "$WORK/status.txt" || fail "apo status does not say it is listed"
+
 if above "$DIRECT" -60; then
     echo "== without a window the sound passes through"
     ALONE=$(play_through)
@@ -215,8 +230,18 @@ if [ -s "$WORK/apo.log" ]; then sed 's/^/    /' "$WORK/apo.log"; else echo "    
 echo "the cable's effects now:"
 effects | sed 's/^/    /'
 
-echo "== removing"
-"$BIN" apo uninstall || fail "removing failed"
+echo "== removing, as Settings › Apps does it (quietly)"
+echo "$QUIET_REMOVAL"
+# "C:\...\sounds-good.exe" ARGS: the program, then what follows it.
+REMOVER=$(echo "$QUIET_REMOVAL" | sed -n 's/^"\([^"]*\)".*/\1/p')
+REMOVER_ARGS=$(echo "$QUIET_REMOVAL" | sed -n 's/^"[^"]*" *//p')
+if [ -n "$REMOVER" ]; then
+    # shellcheck disable=SC2086 # the arguments are separate words
+    "$(cygpath -u "$REMOVER")" $REMOVER_ARGS || fail "removing failed"
+else
+    fail "no command to remove it with; removing it directly"
+    "$BIN" apo uninstall || fail "removing failed"
+fi
 "$BIN" apo status | tee "$WORK/status.txt"
 grep -q "not installed" "$WORK/status.txt" || fail "it still counts as installed"
 effects > "$WORK/after.txt"
@@ -224,8 +249,13 @@ diff "$WORK/before.txt" "$WORK/after.txt" || fail "the cable's effects are not a
 reg query "HKLM\\SOFTWARE\\Sounds Good" > /dev/null 2>&1 && fail "its registry key is still there"
 reg query "HKLM\\SOFTWARE\\Classes\\CLSID\\{545AEFC6-2740-41FE-986F-B67FDB4C5275}" > /dev/null 2>&1 \
     && fail "its COM class is still registered"
-[ -f "/c/Program Files/Sounds Good/sounds_good_apo.dll" ] \
+reg query "$LISTING" > /dev/null 2>&1 && fail "it is still listed in Settings › Apps"
+[ -f "$INSTALLED/sounds_good_apo.dll" ] \
     && echo "::warning::the DLL is still there (in use: it goes at the next restart)"
+# The program removing it ran from there: moved aside, it goes at the next
+# restart.
+[ -f "$INSTALLED/sounds-good.exe" ] && fail "the program copied into Program Files is still there"
+[ -d "/c/ProgramData/Sounds Good" ] && fail "the shared folder in ProgramData is still there"
 if above "$DIRECT" -60; then
     AFTER=$(play_through)
     echo "level once removed: $AFTER dBFS"
