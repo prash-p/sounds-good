@@ -66,6 +66,13 @@ pub fn run(settings: Settings, background: bool) -> anyhow::Result<()> {
         }
         Claim::First(listening) => listening,
     };
+    // After an update unpacked into another folder, the login item would
+    // still start the old copy.
+    match login::follow_this_program() {
+        Ok(true) => log::info!("the login item now starts this copy of Sounds Good"),
+        Ok(false) => {}
+        Err(e) => log::warn!("could not point the login item at this copy: {e:#}"),
+    }
 
     let start = background || settings.autostart;
     let mut core = Core::new(settings, start);

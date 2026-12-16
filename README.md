@@ -252,8 +252,9 @@ Good to know:
   it puts all of that back.
 - **Driver updates** can rewrite a device's effects and take Sounds Good out. The window then says
   so and offers to set it up again.
-- **Updating Sounds Good.** Unpack the new version and run it. When its window opens, it puts its
-  own part of the audio engine in place; Windows asks for permission again for that.
+- **Updating Sounds Good.** Quit the old version, then unpack the new one and run it. When its
+  window opens, it puts its own part of the audio engine in place; Windows asks for permission
+  again for that. If it starts at login, it now starts the new version.
 - **Exclusive mode.** A program that takes a device for itself (some music players' "WASAPI
   exclusive" or ASIO output) bypasses Windows' audio engine with all its effects, this one
   included.
@@ -310,7 +311,9 @@ the window is closed*.
 icon showing. Your system lists it with the others that start at login, and you can switch it off
 there too: on Windows in Task Manager's *Startup apps*, on macOS under *System Settings › General ›
 Login Items* (move the app to Applications first), on Linux in your desktop's startup settings
-(it is `~/.config/autostart/sounds-good.desktop`).
+(it is `~/.config/autostart/sounds-good.desktop`). When you update by unpacking the new version
+somewhere else, the login item follows: each time Sounds Good starts, it points the login item at
+the copy that is running, and leaves it switched on or off as it was.
 
 On Linux the icon needs a desktop that shows apps' icons in its panel. KDE, Cinnamon, Xfce, MATE,
 Budgie and Ubuntu's GNOME do; for GNOME elsewhere install the *AppIndicator and KStatusNotifierItem
