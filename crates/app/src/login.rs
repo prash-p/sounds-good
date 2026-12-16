@@ -22,8 +22,50 @@ pub fn set(enabled: bool) -> anyhow::Result<()> {
     imp::set(enabled)
 }
 
+/// Points the login item, if there is one, at this program: after an update
+/// unpacked into another folder, it would still start the old copy. Leaves
+/// it switched on or off as it was, and returns whether it changed it. A
+/// login item edited to start something else is left alone, and so is
+/// everything while this program runs from a place that is gone by the
+/// next login.
+pub fn follow_this_program() -> anyhow::Result<bool> {
+    let program = program()?;
+    if !lasting(&program) {
+        return Ok(false);
+    }
+    imp::follow(&program)
+}
+
+/// Whether a program will still be where it is at the next login: not in
+/// the temporary folder (where Windows runs a program opened inside a zip
+/// file), nor, on macOS, moved by the system.
+fn lasting(program: &Path) -> bool {
+    if real(program).starts_with(real(&std::env::temp_dir())) {
+        return false;
+    }
+    !(cfg!(target_os = "macos") && moved_by_macos(program))
+}
+
+/// A path with its links (and on Windows its short names, as in
+/// `C:\Users\RUNNER~1`) resolved as far as it exists, and the rest as it is,
+/// so that two paths to one place compare equal whether or not they exist.
+fn real(path: &Path) -> PathBuf {
+    for known in path.ancestors() {
+        if let Ok(resolved) = std::fs::canonicalize(known) {
+            return resolved.join(path.strip_prefix(known).unwrap_or(Path::new("")));
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Opened from the Downloads folder or a disk image, macOS runs a copy of
+/// an app from a place that is gone at the next login.
+fn moved_by_macos(program: &Path) -> bool {
+    let text = program.to_string_lossy();
+    text.contains("/AppTranslocation/") || text.starts_with("/Volumes/")
+}
+
 /// What to start at login: this program.
-#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
 fn program() -> anyhow::Result<PathBuf> {
     // An AppImage runs from a mount that is gone after it exits.
     if let Some(image) = std::env::var_os("APPIMAGE").filter(|p| Path::new(p).is_absolute()) {
@@ -71,6 +113,20 @@ mod imp {
         }
         std::fs::write(&path, desktop_entry(&program)).with_context(|| format!("writing {}", path.display()))
     }
+
+    pub fn follow(program: &Path) -> anyhow::Result<bool> {
+        let Some(path) = entry() else {
+            return Ok(false);
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(false); // none
+        };
+        let Some(text) = repoint_desktop_entry(&text, program) else {
+            return Ok(false);
+        };
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        Ok(true)
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -85,6 +141,32 @@ fn desktop_entry(program: &Path) -> String {
          X-GNOME-Autostart-enabled=true\n",
         exec_quote(program)
     )
+}
+
+/// The desktop entry `text` starting `program`, if it starts another copy
+/// of this program the way [`desktop_entry`] wrote it. Only the `Exec` line
+/// changes: whether the desktop switched the entry off stays as it was.
+#[cfg(any(target_os = "linux", test))]
+fn repoint_desktop_entry(text: &str, program: &Path) -> Option<String> {
+    let exec = format!("Exec={} {BACKGROUND}", exec_quote(program));
+    let end = format!("\" {BACKGROUND}");
+    let mut out = String::with_capacity(text.len() + exec.len());
+    let mut seen = false;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        if seen || !bare.starts_with("Exec=") {
+            out.push_str(line);
+            continue;
+        }
+        seen = true;
+        let ours = bare.starts_with("Exec=\"") && bare.ends_with(&end) && bare.len() > "Exec=\"".len() + end.len();
+        if !ours || bare == exec {
+            return None;
+        }
+        out.push_str(&exec);
+        out.push_str(&line[bare.len()..]);
+    }
+    seen.then_some(out)
 }
 
 /// Desktops switch an entry off instead of removing it.
@@ -167,7 +249,55 @@ mod imp {
             }
             return Ok(());
         }
-        let command = format!("\"{}\" {BACKGROUND}", program()?.display());
+        write(&run_command(&program()?))?;
+        // Switched off in Task Manager earlier? The person just asked for it.
+        // SAFETY: constant, NUL-terminated names.
+        let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, NAME) };
+        Ok(())
+    }
+
+    /// Leaves Task Manager's switch as it is.
+    pub fn follow(program: &Path) -> anyhow::Result<bool> {
+        let Some(command) = read() else {
+            return Ok(false);
+        };
+        let Some(command) = repoint_run_command(&command, program) else {
+            return Ok(false);
+        };
+        write(&command)?;
+        Ok(true)
+    }
+
+    /// The command the login item runs, if there is one.
+    fn read() -> Option<String> {
+        let mut size = 0u32;
+        // SAFETY: constant, NUL-terminated names; only the size is asked for.
+        let probe = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, Some(&mut size)) };
+        if probe != ERROR_SUCCESS {
+            return None;
+        }
+        let mut wide = vec![0u16; size as usize / 2 + 1];
+        let mut size = (wide.len() * 2) as u32;
+        // SAFETY: `wide` has room for the `size` bytes it is said to have.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                NAME,
+                RRF_RT_REG_SZ,
+                None,
+                Some(wide.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if read != ERROR_SUCCESS {
+            return None;
+        }
+        let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        Some(String::from_utf16_lossy(&wide[..len]))
+    }
+
+    fn write(command: &str) -> anyhow::Result<()> {
         let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `wide` is a NUL-terminated string of the given byte length.
         let written = unsafe {
@@ -183,11 +313,26 @@ mod imp {
         if written != ERROR_SUCCESS {
             bail!("could not add the login item to the registry ({written:?})");
         }
-        // Switched off in Task Manager earlier? The person just asked for it.
-        // SAFETY: constant, NUL-terminated names.
-        let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, NAME) };
         Ok(())
     }
+}
+
+/// Windows: what the Run key holds to start `program`.
+#[cfg(any(windows, test))]
+fn run_command(program: &Path) -> String {
+    format!("\"{}\" {BACKGROUND}", program.display())
+}
+
+/// The Run key's `command` changed to start `program`, if it starts another
+/// copy of this program the way [`run_command`] wrote it. Windows' paths
+/// ignore case.
+#[cfg(any(windows, test))]
+fn repoint_run_command(command: &str, program: &Path) -> Option<String> {
+    let new = run_command(program);
+    let end = format!("\" {BACKGROUND}");
+    let path = command.strip_prefix('"').and_then(|c| c.strip_suffix(&end))?;
+    let ours = !path.is_empty() && !path.contains('"');
+    (ours && command.to_lowercase() != new.to_lowercase()).then_some(new)
 }
 
 /// macOS: a launch agent of the user's.
@@ -211,16 +356,28 @@ mod imp {
             return remove(&path);
         }
         let program = program()?;
-        let text = program.to_string_lossy();
-        // Opened from the Downloads folder or the disk image, macOS runs a
-        // copy from a place that is gone at the next login.
-        if text.contains("/AppTranslocation/") || text.starts_with("/Volumes/") {
+        if moved_by_macos(&program) {
             bail!("move Sounds Good to the Applications folder first, and open it from there");
         }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         std::fs::write(&path, launch_agent(&program)).with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Takes effect at the next login, when launchd reads the agent again.
+    pub fn follow(program: &Path) -> anyhow::Result<bool> {
+        let Some(path) = agent() else {
+            return Ok(false);
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(false); // none
+        };
+        let Some(text) = repoint_launch_agent(&text, program) else {
+            return Ok(false);
+        };
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        Ok(true)
     }
 }
 
@@ -281,6 +438,43 @@ fn launch_agent(program: &Path) -> String {
     )
 }
 
+/// The launch agent `text` starting `program`, if it starts another copy of
+/// this program the way [`launch_agent`] wrote it.
+#[cfg(any(target_os = "macos", test))]
+fn repoint_launch_agent(text: &str, program: &Path) -> Option<String> {
+    let new = launch_agent(program);
+    if text == new {
+        return None;
+    }
+    // Which program it starts, as far as `launch_agent` would have said it.
+    let before = match agent_arguments(text)?.as_slice() {
+        [open, g, a, bundle, args, background]
+            if open == "/usr/bin/open" && g == "-g" && a == "-a" && args == "--args" && background == BACKGROUND =>
+        {
+            Path::new(bundle).join("Contents/MacOS/sounds-good")
+        }
+        [program, background] if background == BACKGROUND => PathBuf::from(program),
+        _ => return None,
+    };
+    (launch_agent(&before) == text).then_some(new)
+}
+
+/// The strings of a launch agent's `ProgramArguments`.
+#[cfg(any(target_os = "macos", test))]
+fn agent_arguments(text: &str) -> Option<Vec<String>> {
+    let rest = &text[text.find("<key>ProgramArguments</key>")?..];
+    let array = &rest[rest.find("<array>")? + "<array>".len()..rest.find("</array>")?];
+    let unescape = |s: &str| s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    Some(
+        array
+            .split("<string>")
+            .skip(1)
+            .filter_map(|s| s.split_once("</string>"))
+            .map(|(s, _)| unescape(s))
+            .collect(),
+    )
+}
+
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod imp {
     use super::*;
@@ -291,6 +485,10 @@ mod imp {
 
     pub fn set(_: bool) -> anyhow::Result<()> {
         bail!("not available on this system")
+    }
+
+    pub fn follow(_: &Path) -> anyhow::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -343,6 +541,118 @@ mod tests {
              <string>--background</string>\n"
         ));
         assert!(agent.contains("<key>RunAtLoad</key>\n    <true/>"));
+    }
+
+    #[test]
+    fn a_desktop_entry_follows_an_update() {
+        let old = Path::new("/home/me/sounds-good-0.4.1/sounds-good");
+        let new = Path::new("/home/me/sounds good 0.5.0/sounds-good");
+        let entry = desktop_entry(old);
+        assert_eq!(repoint_desktop_entry(&entry, old), None);
+        assert_eq!(repoint_desktop_entry(&entry, new), Some(desktop_entry(new)));
+        // Switched off by the desktop: it stays off, starting the new copy.
+        let off = format!("{entry}Hidden=true\n");
+        let moved = repoint_desktop_entry(&off, new).unwrap();
+        assert!(moved.contains("\nExec=\"/home/me/sounds good 0.5.0/sounds-good\" --background\n"));
+        assert!(!entry_is_active(&moved));
+        // Windows line endings stay.
+        let crlf = entry.replace('\n', "\r\n");
+        assert_eq!(
+            repoint_desktop_entry(&crlf, new),
+            Some(desktop_entry(new).replace('\n', "\r\n"))
+        );
+    }
+
+    #[test]
+    fn a_desktop_entry_edited_by_hand_is_left_alone() {
+        let new = Path::new("/opt/sounds-good/sounds-good");
+        let entry = desktop_entry(Path::new("/usr/bin/sounds-good"));
+        let wrapped = entry.replace(
+            "Exec=\"/usr/bin/sounds-good\"",
+            "Exec=env GDK_SCALE=2 /usr/bin/sounds-good",
+        );
+        assert_eq!(repoint_desktop_entry(&wrapped, new), None);
+        assert_eq!(repoint_desktop_entry("[Desktop Entry]\nName=Sounds Good\n", new), None);
+    }
+
+    #[test]
+    fn a_run_key_follows_an_update() {
+        let old = Path::new(r"C:\Users\me\Downloads\sounds-good-0.4.1\sounds-good.exe");
+        let new = Path::new(r"C:\Users\me\Downloads\sounds-good-0.5.0\sounds-good.exe");
+        let command = run_command(old);
+        assert_eq!(
+            command,
+            r#""C:\Users\me\Downloads\sounds-good-0.4.1\sounds-good.exe" --background"#
+        );
+        assert_eq!(repoint_run_command(&command, old), None);
+        assert_eq!(
+            repoint_run_command(&command.to_uppercase().replace("--BACKGROUND", "--background"), old),
+            None
+        );
+        assert_eq!(repoint_run_command(&command, new), Some(run_command(new)));
+        // Edited to start something else.
+        assert_eq!(
+            repoint_run_command(r#""C:\x\sounds-good.exe" --background --verbose"#, new),
+            None
+        );
+        assert_eq!(repoint_run_command(r"C:\x\sounds-good.exe --background", new), None);
+        assert_eq!(repoint_run_command(r#""" --background"#, new), None);
+    }
+
+    #[test]
+    fn a_launch_agent_follows_an_update() {
+        let app = Path::new("/Applications/Sounds Good.app/Contents/MacOS/sounds-good");
+        let elsewhere = Path::new("/Users/me/Apps/Sounds Good.app/Contents/MacOS/sounds-good");
+        let bare = Path::new("/Users/me/src/sounds-good/target/release/sounds-good");
+        assert_eq!(repoint_launch_agent(&launch_agent(app), app), None);
+        assert_eq!(
+            repoint_launch_agent(&launch_agent(elsewhere), app),
+            Some(launch_agent(app))
+        );
+        assert_eq!(repoint_launch_agent(&launch_agent(bare), app), Some(launch_agent(app)));
+        assert_eq!(repoint_launch_agent(&launch_agent(app), bare), Some(launch_agent(bare)));
+        let amp = Path::new("/Users/me/A&B/sounds-good");
+        assert_eq!(repoint_launch_agent(&launch_agent(amp), app), Some(launch_agent(app)));
+        // Edited by hand: another key.
+        let edited = launch_agent(elsewhere).replace(
+            "<key>RunAtLoad</key>",
+            "<key>Nice</key>\n    <integer>5</integer>\n    <key>RunAtLoad</key>",
+        );
+        assert_eq!(repoint_launch_agent(&edited, app), None);
+    }
+
+    #[test]
+    fn programs_that_are_gone_by_the_next_login() {
+        assert!(moved_by_macos(Path::new(
+            "/private/var/folders/x/T/AppTranslocation/1/d/Sounds Good.app/Contents/MacOS/sounds-good"
+        )));
+        assert!(moved_by_macos(Path::new(
+            "/Volumes/Sounds Good/Sounds Good.app/Contents/MacOS/sounds-good"
+        )));
+        assert!(!moved_by_macos(Path::new(
+            "/Applications/Sounds Good.app/Contents/MacOS/sounds-good"
+        )));
+        assert!(!lasting(
+            &std::env::temp_dir().join("Temp1_sounds-good.zip").join("sounds-good")
+        ));
+        assert!(lasting(Path::new("/opt/sounds-good/sounds-good")));
+    }
+
+    /// A link stands in for Windows' short names, which the tests cannot make.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_resolves_as_far_as_it_exists() {
+        let dir = std::env::temp_dir().join(format!("sounds-good-login-{}", std::process::id()));
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let resolved = std::fs::canonicalize(&target).unwrap();
+        let through_link = real(&link.join("Temp1_sounds-good.zip").join("sounds-good"));
+        let folder = real(&link);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(through_link, resolved.join("Temp1_sounds-good.zip").join("sounds-good"));
+        assert!(through_link.starts_with(folder));
     }
 
     #[test]
