@@ -5,6 +5,7 @@
 //! everywhere.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use sounds_good_link::LAYOUT_VERSION;
 
@@ -141,6 +142,81 @@ pub fn need(status: &Status, unsupported: Option<&str>) -> Need {
     }
 }
 
+/// Setting up without being asked, when the window opens.
+///
+/// On this route the program does nothing until the component is in place,
+/// so opening the window is taken as the wish to set it up, and Windows'
+/// administrator prompt is where the person says yes or no. The setup
+/// starts once the window has been on screen for a moment, so that the
+/// window explains the prompt that comes up over it, and only for what
+/// needs no choosing: the component missing, or from another version. A
+/// device added later, or a cable as the output, stays the window's to
+/// point out.
+///
+/// It is not started again in this run of the program after the person
+/// declined, or after the setup failed, nor while they had removed the
+/// component themselves: then the window's button is the way.
+#[derive(Debug, Default)]
+pub struct AutoSetup {
+    /// When the window was last shown, until that showing was considered.
+    shown_at: Option<Instant>,
+    /// Declined, or failed, in this run.
+    held_back: bool,
+}
+
+/// What [`AutoSetup::step`] says to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoStep {
+    /// Nothing.
+    Nothing,
+    /// Start in this long; until then, say it is about to start.
+    Soon(Duration),
+    /// Start setting up now.
+    Start,
+}
+
+impl AutoSetup {
+    /// How long the window is on screen before Windows' prompt comes.
+    pub const DELAY: Duration = Duration::from_millis(800);
+
+    /// The window came on screen.
+    pub fn shown(&mut self, now: Instant) {
+        if !self.held_back {
+            self.shown_at = Some(now);
+        }
+    }
+
+    /// The window went off screen, or the route is not the one that needs
+    /// the component: nothing to do for this showing.
+    pub fn pass(&mut self) {
+        self.shown_at = None;
+    }
+
+    /// The person declined, or the setup failed: not again in this run.
+    pub fn hold_back(&mut self) {
+        self.held_back = true;
+        self.shown_at = None;
+    }
+
+    /// What to do now, given what the component needs and whether the
+    /// person removed it themselves.
+    pub fn step(&mut self, need: &Need, removed_by_user: bool, now: Instant) -> AutoStep {
+        let Some(at) = self.shown_at else {
+            return AutoStep::Nothing;
+        };
+        if removed_by_user || !matches!(need, Need::Install | Need::Update) {
+            self.shown_at = None;
+            return AutoStep::Nothing;
+        }
+        let waited = now.saturating_duration_since(at);
+        if waited < Self::DELAY {
+            return AutoStep::Soon(Self::DELAY - waited);
+        }
+        self.shown_at = None;
+        AutoStep::Start
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +319,78 @@ mod tests {
             Some(Placement::Mode),
         )]);
         assert_eq!(need(&s, None), Need::Nothing);
+    }
+
+    #[test]
+    fn opening_the_window_sets_it_up_after_a_moment() {
+        let t0 = Instant::now();
+        let mut auto = AutoSetup::default();
+        // Not before the window is shown.
+        assert_eq!(auto.step(&Need::Install, false, t0), AutoStep::Nothing);
+        auto.shown(t0);
+        let half = AutoSetup::DELAY / 2;
+        assert_eq!(
+            auto.step(&Need::Install, false, t0 + half),
+            AutoStep::Soon(AutoSetup::DELAY - half)
+        );
+        assert_eq!(auto.step(&Need::Install, false, t0 + AutoSetup::DELAY), AutoStep::Start);
+        // Once for each showing.
+        assert_eq!(
+            auto.step(&Need::Install, false, t0 + 2 * AutoSetup::DELAY),
+            AutoStep::Nothing
+        );
+        let t1 = t0 + 10 * AutoSetup::DELAY;
+        auto.shown(t1);
+        assert_eq!(auto.step(&Need::Update, false, t1 + AutoSetup::DELAY), AutoStep::Start);
+    }
+
+    #[test]
+    fn only_what_needs_no_choosing_is_set_up_by_itself() {
+        let t0 = Instant::now();
+        let later = t0 + AutoSetup::DELAY;
+        for need in [
+            Need::Nothing,
+            Need::Unsupported("ARM".into()),
+            Need::Device {
+                id: "id".into(),
+                name: "Headset".into(),
+                problem: "Sounds Good is not set up for Headset".into(),
+            },
+            Need::Cable {
+                name: "CABLE Input".into(),
+            },
+        ] {
+            let mut auto = AutoSetup::default();
+            auto.shown(t0);
+            assert_eq!(auto.step(&need, false, later), AutoStep::Nothing, "{need:?}");
+            // Considered once: the component going missing later in this
+            // showing (removed from Windows' settings, say) brings no prompt.
+            assert_eq!(auto.step(&Need::Install, false, later), AutoStep::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_no_is_respected() {
+        let t0 = Instant::now();
+        let later = t0 + AutoSetup::DELAY;
+        // Removed by the person: they set it up again themselves.
+        let mut auto = AutoSetup::default();
+        auto.shown(t0);
+        assert_eq!(auto.step(&Need::Install, true, later), AutoStep::Nothing);
+        // Declined: not again in this run, however often the window opens.
+        let mut auto = AutoSetup::default();
+        auto.shown(t0);
+        assert_eq!(auto.step(&Need::Install, false, later), AutoStep::Start);
+        auto.hold_back();
+        auto.shown(later);
+        assert_eq!(
+            auto.step(&Need::Install, false, later + AutoSetup::DELAY),
+            AutoStep::Nothing
+        );
+        // Another route, or the window closed before the moment passed.
+        let mut auto = AutoSetup::default();
+        auto.shown(t0);
+        auto.pass();
+        assert_eq!(auto.step(&Need::Install, false, later), AutoStep::Nothing);
     }
 }

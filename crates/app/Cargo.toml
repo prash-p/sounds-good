@@ -51,6 +51,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# The window's handle, for Windows' administrator prompt to come up in front
+# of it (the version eframe uses).
+raw-window-handle = "0.6"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # The icon in the notification area (Windows) and the menu bar (macOS).

@@ -298,7 +298,7 @@ impl Core {
             Status::Stopped => "Stopped".to_string(),
             Status::Starting => "Starting…".to_string(),
             Status::Error(message) => format!("{message}. Trying again…"),
-            Status::NeedsUser(message) => message,
+            Status::NeedsUser(message) => needs_user_text(message),
             Status::Running(_) if !self.params().enabled => "Off".to_string(),
             Status::Running(_) => format!("On: {}{automatic}", preset.map_or("custom settings", |p| p.name())),
         };
@@ -418,6 +418,16 @@ struct App<'a> {
     /// Windows: setting up the route inside the audio engine.
     #[cfg(windows)]
     setup: crate::apo::setup::Setup,
+    /// Windows: setting it up when the window opens.
+    #[cfg(windows)]
+    auto_setup: crate::apo::state::AutoSetup,
+    /// Windows: whether the window was on screen at the last frame.
+    #[cfg(windows)]
+    on_screen: bool,
+    /// Windows: the window's handle (`HWND`), for Windows' administrator
+    /// prompt to come up in front of.
+    #[cfg(windows)]
+    window_handle: Option<isize>,
 }
 
 impl<'a> App<'a> {
@@ -452,6 +462,12 @@ impl<'a> App<'a> {
             was_active: true,
             #[cfg(windows)]
             setup: Default::default(),
+            #[cfg(windows)]
+            auto_setup: Default::default(),
+            #[cfg(windows)]
+            on_screen: false,
+            #[cfg(windows)]
+            window_handle: None,
         }
     }
 
@@ -1260,6 +1276,11 @@ impl App<'_> {
     fn hide(&mut self, ctx: &egui::Context) {
         self.hidden = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        #[cfg(windows)]
+        {
+            self.on_screen = false;
+            self.auto_setup.pass();
+        }
         #[cfg(target_os = "macos")]
         {
             background::app::hide();
@@ -1339,6 +1360,8 @@ impl eframe::App for App<'_> {
         if self.hidden {
             return;
         }
+        #[cfg(windows)]
+        self.on_screen(_frame);
         self.tick();
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1395,14 +1418,47 @@ impl App<'_> {
     /// Notices when an action ended, and starts the route again with what
     /// it changed.
     fn setup_tick(&mut self) {
-        if !self.setup.finished() {
+        use crate::apo::setup::Action;
+
+        let Some(report) = self.setup.finished() else {
             return;
-        }
+        };
+        let (action, ok) = (report.action.clone(), report.ok);
         self.devices = None;
         backend::forget_automatic();
-        let installed = self.setup.last.as_ref().is_some_and(|r| r.ok);
-        if self.core.engine.is_running() || installed {
+        // Removed by the person, the component is set up again only when
+        // they ask; declined, or failed, it is not tried again by itself.
+        let removed = match (&action, ok) {
+            (_, false) => {
+                self.auto_setup.hold_back();
+                None
+            }
+            (Action::Install(_), true) => Some(false),
+            (Action::Uninstall(devices), true) if devices.is_empty() => Some(true),
+            (Action::Uninstall(_), true) => None,
+        };
+        if let Some(removed) = removed.filter(|r| *r != self.core.settings.apo_removed) {
+            self.core.settings.apo_removed = removed;
+            self.core.mark_unsaved();
+        }
+        if self.core.engine.is_running() || ok {
             self.core.engine.start(self.core.settings.clone());
+        }
+    }
+
+    /// Notices the window coming on screen (for setting up when it opens),
+    /// and its handle.
+    fn on_screen(&mut self, frame: &eframe::Frame) {
+        if !self.on_screen {
+            self.on_screen = true;
+            self.auto_setup.shown(Instant::now());
+        }
+        if self.window_handle.is_none() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            self.window_handle = frame.window_handle().ok().and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
+                _ => None,
+            });
         }
     }
 
@@ -1410,7 +1466,7 @@ impl App<'_> {
     /// status line; nothing when all is well.
     fn setup_card(&mut self, ui: &mut egui::Ui) {
         use crate::apo::setup::Action;
-        use crate::apo::state::Need;
+        use crate::apo::state::{AutoStep, Need};
         use crate::apo::system;
 
         let resolved = backend::resolve(self.core.settings.route);
@@ -1419,23 +1475,56 @@ impl App<'_> {
             && self.core.settings.route == Route::Auto
             && backend::available_routes().contains(&Route::Apo);
         if resolved != Route::Apo && !offer {
+            self.auto_setup.pass();
             return;
         }
-        if let Some(action) = self.setup.busy() {
-            let doing = action.doing();
+        let need = if offer { None } else { Some(self.setup.need()) };
+
+        // The window just opened, and the component is missing or from
+        // another version: set it up (Windows asks the person).
+        let step = match (&need, self.setup.busy()) {
+            (Some(need), None) => self
+                .auto_setup
+                .step(need, self.core.settings.apo_removed, Instant::now()),
+            (None, _) => {
+                self.auto_setup.pass();
+                AutoStep::Nothing
+            }
+            (Some(_), Some(_)) => AutoStep::Nothing,
+        };
+        match step {
+            AutoStep::Start => self.setup.start(Action::Install(Vec::new()), self.window_handle),
+            AutoStep::Soon(wait) => ui.ctx().request_repaint_after(wait),
+            AutoStep::Nothing => {}
+        }
+        let about_to = matches!(step, AutoStep::Soon(_)).then(|| Action::Install(Vec::new()));
+        if let Some(action) = self.setup.busy().cloned().or(about_to) {
+            let text = match (&action, &need) {
+                (Action::Install(devices), Some(Need::Install)) if devices.is_empty() => {
+                    "Setting up Sounds Good inside Windows' audio engine, which is needed once. Windows \
+                     asks for permission, then restarts its sound for a moment."
+                        .to_string()
+                }
+                (Action::Install(devices), Some(Need::Update)) if devices.is_empty() => {
+                    "Putting this version's part in Windows' audio engine in place. Windows asks for \
+                     permission, then restarts its sound for a moment."
+                        .to_string()
+                }
+                (action, _) => format!(
+                    "{} Windows asks for permission, then restarts its sound for a moment.",
+                    action.doing()
+                ),
+            };
             card(ui, None, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    ui.label(format!(
-                        "{doing} Windows asks for permission, then restarts its sound for a moment."
-                    ));
+                    ui.label(text);
                 });
             });
             return;
         }
         let failed = self.setup.last.as_ref().filter(|r| !r.ok).map(|r| r.text.clone());
         let failed = failed.as_deref();
-        let need = if offer { None } else { Some(self.setup.need()) };
         let mut start = None;
         let mut open_settings = false;
         match &need {
@@ -1467,8 +1556,8 @@ impl App<'_> {
             Some(Need::Install) => card(ui, failed, |ui| {
                 ui.label(RichText::new("One more step").strong());
                 ui.label(
-                    "Sounds Good works inside Windows' audio engine, where it is set up once. \
-                     Windows asks for permission.",
+                    "Sounds Good works inside Windows' audio engine, where it is set up once; until \
+                     then, the sound is not processed. Windows asks for permission.",
                 );
                 if ui.button("Set it up").clicked() {
                     start = Some(Action::Install(Vec::new()));
@@ -1508,7 +1597,7 @@ impl App<'_> {
             system::open_sound_settings();
         }
         if let Some(action) = start {
-            self.setup.start(action);
+            self.setup.start(action, self.window_handle);
         }
     }
 
@@ -1559,7 +1648,7 @@ impl App<'_> {
         });
         ui.end_row();
         if let Some(action) = start {
-            self.setup.start(action);
+            self.setup.start(action, self.window_handle);
         }
     }
 
@@ -1585,11 +1674,21 @@ impl App<'_> {
                     .on_hover_text("Takes Sounds Good out of every output device, putting back what they had")
                     .clicked()
                 {
-                    self.setup.start(Action::Uninstall(Vec::new()));
+                    self.setup.start(Action::Uninstall(Vec::new()), self.window_handle);
                 }
             });
         }
     }
+}
+
+/// What the tray says when the user has to do something. On Windows, the
+/// window sets the audio engine component up when it opens.
+fn needs_user_text(message: String) -> String {
+    #[cfg(windows)]
+    if backend::apo::needs_setting_up(&message) {
+        return format!("{message}: open the window to set it up");
+    }
+    message
 }
 
 /// A notice that stands out, with what went wrong last, if anything.

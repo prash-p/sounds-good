@@ -3289,6 +3289,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "pipewire",
+ "raw-window-handle",
  "rtrb",
  "serde",
  "sounds-good-dsp",

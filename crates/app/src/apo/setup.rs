@@ -47,6 +47,7 @@ impl Action {
 /// How the last action went.
 #[derive(Clone, Debug)]
 pub struct Report {
+    pub action: Action,
     pub ok: bool,
     /// What it did, or why not.
     pub text: String,
@@ -101,15 +102,17 @@ impl Setup {
         self.job.as_ref().map(|(action, _)| action)
     }
 
-    /// Starts an action, unless one is under way.
-    pub fn start(&mut self, action: Action) {
+    /// Starts an action, unless one is under way. `window` is the window's
+    /// handle (`HWND`), which Windows' administrator prompt then comes up in
+    /// front of.
+    pub fn start(&mut self, action: Action, window: Option<isize>) {
         if self.job.is_some() {
             return;
         }
         let args = action.args();
         let spawned = std::thread::Builder::new()
             .name("sounds-good-setup".into())
-            .spawn(move || system::run_elevated(&args));
+            .spawn(move || system::run_elevated(&args, window));
         match spawned {
             Ok(handle) => {
                 self.last = None;
@@ -117,6 +120,7 @@ impl Setup {
             }
             Err(e) => {
                 self.last = Some(Report {
+                    action,
                     ok: false,
                     text: format!("could not start: {e}"),
                 })
@@ -124,41 +128,31 @@ impl Setup {
         }
     }
 
-    /// Whether the action under way has just ended; true once for each.
-    pub fn finished(&mut self) -> bool {
+    /// The report of the action under way, once it has ended; given once
+    /// for each.
+    pub fn finished(&mut self) -> Option<&Report> {
         if !self.job.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
-            return false;
+            return None;
         }
-        let Some((action, handle)) = self.job.take() else {
-            return false;
+        let (action, handle) = self.job.take()?;
+        let (ok, text) = match handle.join() {
+            Ok(Ok((true, text))) => (true, text),
+            Ok(Ok((false, text))) if text.is_empty() => (
+                false,
+                format!("{} did not complete", action.doing().trim_end_matches('…')),
+            ),
+            Ok(Ok((false, text))) => (false, text.strip_prefix("error: ").unwrap_or(&text).to_string()),
+            Ok(Err(e)) => (false, format!("{e:#}")),
+            Err(_) => (false, "the setup stopped unexpectedly".into()),
         };
-        let report = match handle.join() {
-            Ok(Ok((true, text))) => Report { ok: true, text },
-            Ok(Ok((false, text))) if text.is_empty() => Report {
-                ok: false,
-                text: format!("{} did not complete", action.doing().trim_end_matches('…')),
-            },
-            Ok(Ok((false, text))) => Report {
-                ok: false,
-                text: text.strip_prefix("error: ").unwrap_or(&text).to_string(),
-            },
-            Ok(Err(e)) => Report {
-                ok: false,
-                text: format!("{e:#}"),
-            },
-            Err(_) => Report {
-                ok: false,
-                text: "the setup stopped unexpectedly".into(),
-            },
-        };
-        if report.ok {
-            log::info!("{action:?}: {}", report.text.replace('\n', "; "));
+        if ok {
+            log::info!("{action:?}: {}", text.replace('\n', "; "));
         } else {
-            log::warn!("{action:?}: {}", report.text);
+            log::warn!("{action:?}: {text}");
         }
-        self.last = Some(report);
         self.refresh();
-        true
+        self.last = Some(Report { action, ok, text });
+        self.last.as_ref()
     }
 }
 

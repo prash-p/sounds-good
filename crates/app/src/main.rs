@@ -77,6 +77,15 @@ enum Command {
     #[cfg(windows)]
     #[command(subcommand)]
     Apo(ApoCommand),
+    /// Remove Sounds Good from this computer: from Windows' audio engine and
+    /// the output devices, from the apps that start at login, and from
+    /// Settings › Apps (Windows asks for administrator rights)
+    #[cfg(windows)]
+    Uninstall {
+        /// Show no message when done
+        #[arg(long)]
+        quiet: bool,
+    },
 }
 
 #[cfg(windows)]
@@ -191,6 +200,8 @@ fn main() -> anyhow::Result<()> {
         }
         #[cfg(windows)]
         Some(Command::Apo(command)) => apo_command(command),
+        #[cfg(windows)]
+        Some(Command::Uninstall { quiet }) => uninstall(quiet),
         Some(Command::ConfigPath) => {
             match Settings::path() {
                 Some(path) => println!("{}", path.display()),
@@ -275,7 +286,7 @@ fn apo_command(command: ApoCommand) -> anyhow::Result<()> {
             args.push("--device".into());
             args.push(id.clone());
         }
-        let (ok, text) = system::run_elevated(&args)?;
+        let (ok, text) = system::run_elevated(&args, None)?;
         if !text.is_empty() {
             println!("{text}");
         }
@@ -300,6 +311,59 @@ fn apo_command(command: ApoCommand) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `sounds-good uninstall`, which *Uninstall* in Settings › Apps runs:
+/// takes Sounds Good off the computer. A running copy is asked to quit
+/// first, so that it lets go of the shared file and does not set the
+/// component up again; then the component goes (as administrator: Windows
+/// asks), with the shared folder and the login item. A message says how it
+/// went, unless `quiet`.
+#[cfg(windows)]
+fn uninstall(quiet: bool) -> anyhow::Result<()> {
+    use apo::system;
+
+    if background::quit_running() {
+        log::info!("asked the running Sounds Good to quit");
+    }
+    let removed = if system::is_elevated() {
+        system::uninstall(&[]).map(|text| (true, text))
+    } else {
+        system::run_elevated(&["apo".into(), "uninstall".into()], None)
+    };
+    let outcome = match removed {
+        Ok((true, _)) => {
+            system::remove_shared_folder();
+            Ok(match login::set(false) {
+                Ok(()) => String::new(),
+                Err(e) => format!("\n\nIt may still try to start at login: {e:#}."),
+            })
+        }
+        Ok((false, text)) if text.is_empty() => Err("the removal did not complete".to_string()),
+        Ok((false, text)) => Err(text.strip_prefix("error: ").unwrap_or(&text).to_string()),
+        Err(e) => Err(format!("{e:#}")),
+    };
+    match outcome {
+        Ok(note) => {
+            if !quiet {
+                system::message(
+                    &format!(
+                        "Sounds Good is removed from this computer, and your output devices have \
+                         their own effects back.\n\nYou can delete the folder you unpacked Sounds \
+                         Good into.{note}"
+                    ),
+                    false,
+                );
+            }
+            Ok(())
+        }
+        Err(why) => {
+            if !quiet {
+                system::message(&format!("Sounds Good was not removed: {why}."), true);
+            }
+            bail!("Sounds Good was not removed: {why}")
+        }
+    }
 }
 
 fn list_devices() -> anyhow::Result<()> {

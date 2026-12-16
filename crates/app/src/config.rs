@@ -96,6 +96,10 @@ pub struct Settings {
     pub keep_running: bool,
     /// Presets picked automatically by output device, app and time of day.
     pub profiles: Profiles,
+    /// Windows: the person took Sounds Good out of Windows' audio engine
+    /// with the window's button. Opening the window then no longer sets it
+    /// up by itself, until they set it up again.
+    pub apo_removed: bool,
 }
 
 impl Default for Settings {
@@ -113,6 +117,7 @@ impl Default for Settings {
             autostart: true,
             keep_running: true,
             profiles: Profiles::default(),
+            apo_removed: false,
         }
     }
 }
