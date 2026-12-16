@@ -65,8 +65,9 @@ fn moved_by_macos(program: &Path) -> bool {
     text.contains("/AppTranslocation/") || text.starts_with("/Volumes/")
 }
 
-/// What to start at login: this program.
-fn program() -> anyhow::Result<PathBuf> {
+/// This program, as it is started again: what to start at login, and what
+/// tells this copy from another (see [`crate::background`]).
+pub fn program() -> anyhow::Result<PathBuf> {
     // An AppImage runs from a mount that is gone after it exits.
     if let Some(image) = std::env::var_os("APPIMAGE").filter(|p| Path::new(p).is_absolute()) {
         return Ok(image.into());
