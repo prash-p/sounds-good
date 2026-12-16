@@ -3,16 +3,20 @@ come down. See the [README](https://github.com/prash-p/sounds-good#readme) for t
 
 ## New in this version
 
-- **Windows: it sets itself up.** Opening Sounds Good sets it up inside Windows' audio engine
-  straight away; Windows' permission prompt is the only step, where before there was a *Set it
-  up* button to notice first. If you say no, the window keeps that button, and asks again the
-  next time Sounds Good starts.
-- **Windows: in Settings › Apps.** Sounds Good is now listed under *Settings › Apps › Installed
-  apps*, and uninstalling it there takes all of it away: it closes Sounds Good, gives your output
-  devices their own effects back, and removes its part in the audio engine and the login item.
-  Before, deleting the unpacked folder left the part in the audio engine behind.
-- **Coming from 0.4.0:** run the new version. When its window opens, it puts its part of the audio
-  engine in place and adds the listing; Windows asks for permission for that.
+- **Updating is one step.** Unpack the new version and run it. If Sounds Good is already running,
+  in the notification area, menu bar or panel, that copy quits and the new one takes its place.
+  Before, its window came up instead, and the new version did not start. On Windows the new
+  version then puts its own part of the audio engine in place when its window opens; Windows asks
+  for permission for that.
+- **Start at login follows an update.** Unpacked into another folder, the new version is the one
+  that starts at login from its first start on: Sounds Good points the login item at the copy
+  that is running, and leaves it switched on or off as it was. Before, login kept starting the old
+  copy, which on Windows put its older part of the audio engine back.
+- **Coming from 0.4.1:** run the new version; the running 0.4.1 quits by itself. **From 0.4.0 or
+  earlier:** quit it first (*Quit* in its icon's menu), then run the new version: those cannot be
+  asked to quit, and opening the new one would only bring the old window up. On Windows, when the
+  new window opens it puts its part of the audio engine in place and lists Sounds Good in
+  *Settings › Apps*.
 
 **Coming from 0.3.0 on Windows?** The window offers the new way: click *Set it up*, then make
 your speakers or headphones Windows' output again instead of *CABLE Input* (the window has a
