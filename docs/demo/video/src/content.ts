@@ -3,10 +3,25 @@
 
 export const HERO = {
   whisper: 'You turn it up to hear the whispers…',
-  gunfight: '…then the action scene blasts you.',
+  gunfight: '…then the gunfight blasts you.',
   fixed: 'Sounds Good evens it out, live.',
   legend: {orig: 'As released', proc: 'With Sounds Good'},
-  jump: 'jump in loudness', // under the "+19 dB" figures
+  jump: 'Jump in loudness, whisper → gunfight', // under the "+19 dB" figures
+};
+
+// The promo (a video with sound): the opening plays twice, with the app off and
+// on, then a quick look at the app.
+export const PROMO = {
+  app: 'Sounds Good', // by the on/off switch
+  on: 'Again, with Sounds Good on.',
+  calm: 'Same gunfight. No blast.',
+  beats: {
+    presets: {title: 'Four presets. One click.', items: ['Leveling', 'Gentle', 'Movie', 'Night']},
+    fine: {title: 'Every setting, if you want it.', body: 'Heard at once, saved as you go.'},
+    auto: {title: 'Picks the preset for you.', body: 'By output device, app and time of day.'},
+    surround: {title: '5.1 and 7.1, dialogue first.', body: 'Mixed down to stereo with the dialogue up front.'},
+  },
+  platforms: {title: 'For everything your computer plays.', items: ['Linux', 'macOS', 'Windows']},
 };
 
 export const TOUR = {

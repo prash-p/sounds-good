@@ -2,8 +2,8 @@
 
 ## Demo animations
 
-The demo animations (`docs/demo.webp`, `docs/tour.webp`) and the code that makes them
-(`docs/demo/`) are not part of the program. They show excerpts of the film
+The demo animations (`docs/demo.webp`, `docs/tour.webp`), the promo video made by the same code,
+and that code (`docs/demo/`) are not part of the program. They show excerpts of the film
 *Tears of Steel*, (CC) Blender Foundation | [mango.blender.org](https://mango.blender.org),
 licensed under [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/).
 The excerpts are shortened and shown both as released and as processed by Sounds Good, and their

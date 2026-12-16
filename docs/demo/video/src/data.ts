@@ -24,7 +24,7 @@ export type Data = {
     filmAt: number; // where the film clip starts in the hero take's video
     clipLen: number;
     cutAt: number; // the cut from the whisper to the gunfight, in clip seconds
-    orig: number[]; // short-term loudness (LUFS) every 0.1 s of the clip, as released
+    orig: number[]; // momentary loudness (LUFS, of the 400 ms up to each point) every 0.1 s of the clip, as released
     proc: number[]; // ...and as Sounds Good played it
     stats: {orig: Part; proc: Part}; // integrated loudness of each part, and the jump
     subtitles: [number, number, string][]; // clip seconds

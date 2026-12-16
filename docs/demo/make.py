@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Builds the README's animations, docs/demo.webp and docs/tour.webp.
+"""Builds the README's animations, docs/demo.webp and docs/tour.webp, and a
+promo video with sound, cache/sounds-good.mp4.
 
     python3 make.py all              # everything, from nothing (about 15 minutes)
     python3 make.py fetch            # the film's excerpts (kept in cache/film)
     python3 make.py takes            # film the real app (kept in cache/takes)
     python3 make.py prepare          # clips, loudness and data for the animations
-    python3 make.py render           # the animations, as PNG frames
+    python3 make.py render           # the animations as PNG frames, and the promo as an MP4
     python3 make.py encode           # the WebP files in docs/
     python3 make.py shot             # a screenshot of the app's window, to read coordinates from
     python3 make.py studio           # edit the animations live in a browser
 
     --only NAME (repeatable) limits takes to those takes, render and encode
-    to those outputs (hero, tour). Steps can be combined: `render encode`.
+    to those outputs (hero, tour, promo). Steps can be combined: `render encode`.
 
 Each step uses what the earlier ones left in cache/ and video/, so to change
 only words or timing, edit video/src/ and run `render encode`. README.md here
@@ -63,11 +64,17 @@ HERO = dict(
 
 # What to render. The design is 1920x1080; `width` is the output size: the
 # README shows it about 830 px wide, so 1600 stays sharp on high-density screens.
-# `quality` is the WebP quality (0-100) of each frame.
+# `quality` is the WebP quality (0-100) of each frame; `crf` the MP4's (lower is
+# better). The promo is a video with sound, to share; it is not committed.
 OUTPUTS = {
-    'hero': dict(composition='Hero', file=REPO / 'docs' / 'demo.webp', width=1600, fps=12, quality=65),
+    'hero': dict(composition='Hero', file=REPO / 'docs' / 'demo.webp', width=1440, fps=12, quality=65),
     'tour': dict(composition='Tour', file=REPO / 'docs' / 'tour.webp', width=1600, fps=12, quality=65),
+    'promo': dict(composition='Promo', file=CACHE / 'sounds-good.mp4', width=1920, fps=30, crf=27),
 }
+
+
+def is_video(name):
+    return OUTPUTS[name]['file'].suffix == '.mp4'
 
 
 def log(*a):
@@ -116,16 +123,16 @@ def write_audio(path, samples):
         raise RuntimeError(f'writing {path}')
 
 
-def short_term(path):
-    """EBU R128 short-term loudness (3 s window), every 0.1 s: S[i] covers (i+1)/10 - 3 .. (i+1)/10."""
+def momentary(path):
+    """EBU R128 momentary loudness (400 ms window), every 0.1 s: M[i] covers (i+1)/10 - 0.4 .. (i+1)/10."""
     err = run(['ffmpeg', '-nostats', '-hide_banner', '-nostdin', '-v', 'verbose', '-i', path, '-af', 'ebur128', '-f',
                'null', '-'], capture_output=True, text=True).stderr
-    return [float(m.group(1)) for m in re.finditer(r' t: [\d.]+\s+TARGET:\S+ LUFS\s+M:\s*-?[\d.]+ S:\s*(-?[\d.]+)', err)]
+    return [float(m.group(1)) for m in re.finditer(r' t: [\d.]+\s+TARGET:\S+ LUFS\s+M:\s*(-?[\d.]+)', err)]
 
 
-def centred(series, t):
-    """Short-term loudness of the 3 s around time t (seconds into the file)."""
-    i = round((t + 1.5) * 10) - 1
+def loudness_at(series, t):
+    """Momentary loudness of the 400 ms up to time t (seconds into the file), as a meter shows it."""
+    i = round(t * 10) - 1
     return series[max(0, min(len(series) - 1, i))]
 
 
@@ -309,10 +316,8 @@ def prepare(_args):
     ffmpeg('-i', film / 'whisper.mp4', '-i', film / 'gunfight.mp4', '-filter_complex',
            f'[0:v]trim=start={w0 - ww:.6f}:end={w1 - ww:.6f},setpts=PTS-STARTPTS[a];'
            f'[1:v]trim=start={g0 - gg:.6f}:end={g1 - gg:.6f},setpts=PTS-STARTPTS[b];'
-           '[a][b]concat=n=2:v=1:a=0,scale=1440:-2:flags=lanczos[v]',
+           '[a][b]concat=n=2:v=1:a=0[v]',  # full size (1920x800): the promo shows it full width
            '-map', '[v]', '-r', FPS_FILM, '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p', PUBLIC / 'film.mp4')
-    ffmpeg('-i', PUBLIC / 'film.mp4', '-frames:v', '1', '-q:v', '2', PUBLIC / 'film_first.jpg')
-    ffmpeg('-sseof', '-0.1', '-i', PUBLIC / 'film.mp4', '-frames:v', '1', '-q:v', '2', PUBLIC / 'film_last.jpg')
 
     # The takes, as the video shows them.
     for name in TAKES:
@@ -321,6 +326,11 @@ def prepare(_args):
                '-pix_fmt', 'yuv420p', PUBLIC / 'takes' / f'{name}.mp4')
         t = json.loads((CACHE / 'takes' / f'{name}.json').read_text())
         v0 = t['video_start']
+        # What the app played during the take, from the start of its video.
+        sound = read_audio(CACHE / 'takes' / f'{name}.wav')
+        skip = round((v0 - t['audio_start']) * RATE)
+        sound = sound[skip:] if skip >= 0 else np.concatenate([np.zeros((-skip, 2), 'f4'), sound])
+        write_audio(PUBLIC / 'takes' / f'{name}.wav', sound)
         events = []
         for e in t['events']:
             e = dict(e, t=round(e['t'] - v0, 3))
@@ -333,12 +343,23 @@ def prepare(_args):
     marks = json.loads((CACHE / 'sounds' / 'hero.json').read_text())
     t = json.loads((CACHE / 'takes' / 'hero.json').read_text())
     played_path, rec_path = CACHE / 'sounds' / 'hero.wav', CACHE / 'takes' / 'hero.wav'
-    lag = find_lag(read_audio(played_path), read_audio(rec_path)) / RATE
-    s_orig, s_proc = short_term(played_path), short_term(rec_path)
+    played, recorded = read_audio(played_path), read_audio(rec_path)
+    lag = find_lag(played, recorded) / RATE
+    m_orig, m_proc = momentary(played_path), momentary(rec_path)
     c0, cut, c1 = marks['clip_start'], marks['cut'], marks['clip_end']
     steps = int(round((c1 - c0) * 10)) + 1
-    orig = [round(centred(s_orig, c0 + i / 10), 2) for i in range(steps)]
-    proc = [round(centred(s_proc, lag + c0 + i / 10), 2) for i in range(steps)]
+    orig = [round(loudness_at(m_orig, c0 + i / 10), 1) for i in range(steps)]
+    proc = [round(loudness_at(m_proc, lag + c0 + i / 10), 1) for i in range(steps)]
+
+    # The sound of the clip for the promo: as released, and as the app played it,
+    # both from the clip's start, at one gain that keeps the louder below -1 dBFS.
+    (PUBLIC / 'audio').mkdir(parents=True, exist_ok=True)
+    n = round((c1 - c0 + HERO['tail']) * RATE)
+    released = played[round(c0 * RATE):][:n]
+    through = recorded[round((lag + c0) * RATE):][:n]
+    gain = min(1.0, 10 ** (-1 / 20) / max(np.abs(released).max(), np.abs(through).max()))
+    write_audio(PUBLIC / 'audio' / 'released.wav', released * gain)
+    write_audio(PUBLIC / 'audio' / 'through.wav', through * gain)
 
     def part(path, shift):
         return dict(whisper=integrated(path, shift + c0, shift + cut), gunfight=integrated(path, shift + cut, shift + c1))
@@ -393,16 +414,24 @@ def render(args):
     node_ready()
     for name in args.names or list(OUTPUTS):
         o = OUTPUTS[name]
-        out = frames_dir(name)
-        shutil.rmtree(out, ignore_errors=True)
         log(f"render {name}: {o['width']} px wide, {o['fps']} fps")
-        cmd = ['npx', 'remotion', 'render', 'src/index.ts', o['composition'], out, '--sequence', '--image-format=png',
+        if is_video(name):
+            # Straight to an MP4 with its sound; `encode` has nothing to do.
+            out = o['file']
+            fmt = ['--codec=h264', f"--crf={o['crf']}", '--x264-preset=slow', '--audio-codec=aac', '--audio-bitrate=160k']
+        else:
+            out = frames_dir(name)
+            shutil.rmtree(out, ignore_errors=True)
+            fmt = ['--sequence', '--image-format=png']
+        cmd = ['npx', 'remotion', 'render', 'src/index.ts', o['composition'], out, *fmt,
                f"--scale={o['width'] / 1920}", f"--props={json.dumps(dict(fps=o['fps']))}", '--log=error',
                f'--concurrency={max(1, (os.cpu_count() or 2) - 1)}']
         b = browser()
         if b:
             cmd.append(f'--browser-executable={b}')
         run(cmd, cwd=VIDEO)
+        if is_video(name):
+            log(f"  {out.relative_to(HERE)}: {duration(out):.1f} s, {out.stat().st_size / 1e6:.1f} MB")
 
 
 def _encode_one(name):
@@ -416,11 +445,13 @@ def _encode_one(name):
 
 def encode(args):
     from concurrent.futures import ProcessPoolExecutor
-    names = args.names or list(OUTPUTS)
+    names = [n for n in args.names or list(OUTPUTS) if not is_video(n)]
     for name in names:
         if not any(frames_dir(name).glob('*.png')):
             raise SystemExit(f'no frames for {name}: run render first')
         log(f"encode {name} -> {OUTPUTS[name]['file'].relative_to(REPO)}")
+    if not names:
+        return
     with ProcessPoolExecutor(len(names)) as pool:
         for line in pool.map(_encode_one, names):
             log(f'  {line}')
@@ -452,7 +483,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('steps', nargs='+', help='all, or one or more of: ' + ', '.join(STEPS))
     ap.add_argument('--only', dest='names', action='append',
-                    help='a take (for takes) or an output (render, encode: hero, tour); repeatable')
+                    help='a take (for takes) or an output (render, encode: hero, tour, promo); repeatable')
     args = ap.parse_args()
     steps = ['fetch', 'takes', 'prepare', 'render', 'encode'] if args.steps == ['all'] else args.steps
     CACHE.mkdir(exist_ok=True)

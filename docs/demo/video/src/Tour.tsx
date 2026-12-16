@@ -14,7 +14,7 @@ const APP = {w: 840, h: 920}; // the view of the app
 const APP_X = 1920 - M - APP.w;
 const APP_Y = (1080 - APP.h) / 2;
 const TEXT_W = APP_X - 70 - M;
-const FULL = 880; // a camera that shows the window's full width
+export const FULL = 880; // a camera that shows the window's full width
 
 /** A scene with the app: its title and words on the left, a take on the right. */
 const WithApp: React.FC<{
@@ -289,7 +289,8 @@ const Platforms: React.FC = () => {
 };
 
 // ------------------------------------------------------------------ End
-const End: React.FC = () => {
+/** The last card: the name, where to get it. The promo ends on it too. */
+export const End: React.FC = () => {
   const E = TOUR.end;
   return (
     <AbsoluteFill style={{alignItems: 'center', justifyContent: 'center'}}>

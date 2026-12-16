@@ -1,6 +1,6 @@
 # Sounds Good
 
-<img src="docs/demo.webp" width="100%" alt="Demo: a film's whispered dialogue, then a gunfight that is 19 dB louder. Sounds Good runs beside it, and a chart of the film's loudness as released and through Sounds Good shows the dialogue lifted and the gunfight turned down: the jump shrinks to 6 dB.">
+<img src="docs/demo.webp" width="100%" alt="Demo: a film's whispered dialogue, then a gunfight. Live loudness meters under the film show the gunfight slamming in 19 dB louder as released, while through Sounds Good the jump is only 6 dB.">
 
 <sub>Film: <i>Tears of Steel</i>, (CC) Blender Foundation, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</sub>
 
@@ -542,8 +542,8 @@ crates/app   routing, settings, command line and window
   background.rs, tray.rs, login.rs
                         running without the window: one copy at a time, the icon and its menu,
                         starting at login
-docs/demo    the animations at the top of this page: films the real app headless, animates
-             with Remotion, encodes to WebP (python3 docs/demo/make.py all; see its README)
+docs/demo    the animations on this page and a promo video with sound: films the real app
+             headless, animates with Remotion (python3 docs/demo/make.py all; see its README)
 ```
 
 ```sh
