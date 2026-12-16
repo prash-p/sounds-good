@@ -206,14 +206,16 @@ is 1.5 ms later than without it, as on Linux.
 
 1. Unpack the zip file and run `sounds-good.exe`. Keep `sounds_good_apo.dll` in the same folder:
    it is the part that goes into the audio engine.
-2. The window asks for one more step: click *Set it up*. Windows asks for permission, and the
-   sound stops for a moment while Windows restarts its audio.
+2. The window sets Sounds Good up in the audio engine by itself. Windows asks for permission,
+   once, and the sound stops for a moment while Windows restarts its audio.
+
+If you say no, nothing is processed: the window then has a *Set it up* button for when you are
+ready, and asks again the next time Sounds Good starts.
 
 The program is not yet signed with a code-signing certificate, so the first time Windows may show
 "Windows protected your PC". Click *More info*, then *Run anyway*.
 
-What setting it up does, all of which *Devices and routing › Remove from Windows* (or
-`sounds-good apo uninstall`) undoes:
+What setting it up does:
 
 - copies `sounds_good_apo.dll` to `C:\Program Files\Sounds Good` and registers it with Windows;
 - adds it to the effects of every output device (speakers, headphones, HDMI, …), but not to
@@ -221,7 +223,17 @@ What setting it up does, all of which *Devices and routing › Remove from Windo
   runs that effect right after itself, so nothing is lost. What it changes is recorded, so that
   removing it puts back exactly what was there;
 - makes `C:\ProgramData\Sounds Good`, where the window and the audio engine exchange settings and
-  meters.
+  meters;
+- copies `sounds-good.exe` next to the DLL, and lists Sounds Good in *Settings › Apps › Installed
+  apps*.
+
+To take it all away, uninstall Sounds Good there like any other app (or run `sounds-good
+uninstall`). That closes Sounds Good, puts the devices' effects back as they were, removes
+everything listed above and the login item, and says when it is done; the folder you unpacked
+Sounds Good into can then be deleted. *Devices and routing › Remove from Windows* in the window
+(or `sounds-good apo uninstall`) takes it out of the audio engine the same way while the program
+stays, to go back to the cable for instance. Removed from the window, it is set up again only when
+you click *Set it up*.
 
 The sound is processed while the app runs, in the window or in the notification area. While it
 does not run, the sound passes through unchanged (still 1.5 ms later). Windows' sound settings
@@ -240,6 +252,8 @@ Good to know:
   it puts all of that back.
 - **Driver updates** can rewrite a device's effects and take Sounds Good out. The window then says
   so and offers to set it up again.
+- **Updating Sounds Good.** Unpack the new version and run it. When its window opens, it puts its
+  own part of the audio engine in place; Windows asks for permission again for that.
 - **Exclusive mode.** A program that takes a device for itself (some music players' "WASAPI
   exclusive" or ASIO output) bypasses Windows' audio engine with all its effects, this one
   included.
@@ -350,11 +364,15 @@ sounds-good apo uninstall [--device ID]...
 sounds-good apo status         Windows: set up, remove or check the audio engine route; without
                                --device, install sets up every output device but virtual cables,
                                and uninstall removes it from all of them and from Windows
+sounds-good uninstall [--quiet]
+                               Windows: remove Sounds Good from the computer, as uninstalling
+                               it in Settings › Apps does
 ```
 
 `--bypass` passes the sound through unprocessed, which is what the delay measurements use.
-`apo install` and `apo uninstall` ask for administrator rights when they do not have them (Windows
-shows its prompt), and print what they did. `apo status` lists the output devices with their ids,
+`apo install`, `apo uninstall` and `uninstall` ask for administrator rights when they do not have
+them (Windows shows its prompt); the first two print what they did, and `uninstall` says how it
+went in a message unless `--quiet`. `apo status` lists the output devices with their ids,
 whether Sounds Good is set up on each and what it last did there: playing or not, processed or
 passed through, sample rate and delay. On the audio engine route `run` does not process anything
 itself: it hands the settings to the audio engine and shows its meters.
@@ -406,12 +424,15 @@ end. It checks that setting up without naming a device leaves a virtual cable al
 up again changes nothing, that Windows' audio engine loads the component, that the tone comes
 through untouched while no window runs and while the processing is switched off, that the Night
 preset raises it by about 19 dB, that `apo status` and the window report playing, processing and
-the 1.5 ms delay, and that removing it puts the cable's effects back exactly as they were, takes
-the registration out, and leaves the tone as it was. The cable passes the system volume on
-unchanged, so where Windows applies it relative to the processing could not be checked there
-(Windows applies it after its effects, by Microsoft's account). A device with effects of its
-maker's, which Sounds Good then runs after itself, the window's *Set it up* button and its
-administrator prompt, and Windows 10 have not been tried.
+the 1.5 ms delay, that Sounds Good is listed in *Settings › Apps*, and that the command listed
+there for a quiet removal puts the cable's effects back exactly as they were, takes out the
+registration, the listing, the program's copy and the shared folder, and leaves the tone as it
+was. The cable passes the system volume on unchanged, so where Windows applies it relative to the
+processing could not be checked there (Windows applies it after its effects, by Microsoft's
+account). Version 0.4.0 was also set up from its window, through Windows' administrator prompt,
+and used on a physical Windows PC. A device with effects of its maker's, which Sounds Good then
+runs after itself, the window setting it up by itself when it opens, removal from *Settings ›
+Apps* with its message, and Windows 10 have not been tried.
 `tests/e2e/windows-cable.sh` plays clicks into the cable and has Sounds Good pass them from the
 cable's recording end back to its playback end 12 dB quieter, so that each click goes round and
 round. That every round is exactly 12 dB below the last shows that the sound passes through at
@@ -478,9 +499,12 @@ over before posting, since device names can contain your name. Common problems f
   is switched off. What the component itself says can be read with
   [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview), run as administrator
   with *Capture › Capture Global Win32* on: its lines start with "Sounds Good APO".
-- **No sound at all after setting it up (Windows).** Remove it (*Remove from Windows*, or
-  `sounds-good apo uninstall`), which puts back the devices' effects as they were, and please
-  report it with the diagnostics.
+- **No sound at all after setting it up (Windows).** Uninstall Sounds Good in *Settings › Apps*
+  (or use *Remove from Windows* in its window), which puts back the devices' effects as they
+  were, and please report it with the diagnostics.
+- **Windows asks for permission when the window opens (Windows).** Sounds Good is not set up in
+  the audio engine yet, or a new version's part needs putting in place. Saying yes once is
+  enough. After a no, nothing changes, and the window has a *Set it up* button.
 - **No sound, "nothing playing" (Windows, cable).** Windows is not playing to the cable: check
   that *CABLE Input* is the default output. Or the program may not listen to the cable: *Settings ›
   Privacy & security › Microphone › Let desktop apps access your microphone* must be on, because
