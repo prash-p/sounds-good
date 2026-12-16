@@ -3,10 +3,13 @@
 //!
 //! Two copies would each route the system's sound: on Linux two virtual
 //! devices fight over being the default, and on the two-device route both
-//! capture the same device and play it twice. A second launch therefore asks
-//! the first to show its window, and exits.
+//! capture the same device and play it twice. A second launch of the same
+//! program therefore asks the first to show its window, and exits. A launch
+//! of another version, or of a copy elsewhere, replaces the running one
+//! instead: that is how an update starts, and on Windows the new version
+//! then puts its own part of the audio engine in place.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -61,14 +64,16 @@ impl Remote {
 
 /// What [`claim`] found.
 pub enum Claim {
-    /// This is the only copy. Keep the value for as long as the program runs:
-    /// a later launch reaches this copy through it.
+    /// This is the only copy (now). Keep the value for as long as the
+    /// program runs: a later launch reaches this copy through it.
     First(#[allow(dead_code)] Option<Listening>),
-    /// Another copy is running, and was asked to show its window.
+    /// The same program is running, and was asked to show its window.
     AlreadyRunning,
 }
 
-/// Makes this the running copy, unless one is running already.
+/// Makes this the running copy. When the same program runs already, it is
+/// asked to show its window instead; another version, or a copy elsewhere,
+/// is asked to quit, and this one takes its place once it has.
 ///
 /// Two copies started at the same instant can both win; that is left alone,
 /// a person does not click that fast.
@@ -76,19 +81,121 @@ pub fn claim(remote: &Remote) -> Claim {
     let Some(address) = imp::address() else {
         return Claim::First(None);
     };
-    claim_at(&address, remote)
+    claim_at(&address, remote, &Identity::this())
 }
 
-fn claim_at(address: &Path, remote: &Remote) -> Claim {
-    if imp::ask(address, Request::Show) {
-        return Claim::AlreadyRunning;
+fn claim_at(address: &Path, remote: &Remote, me: &Identity) -> Claim {
+    let running = match imp::ask(address, Request::Identify) {
+        Reply::Nobody => return listen(address, remote, me),
+        Reply::Done(text) => Identity::parse(&text),
+        // Running, but older than this question: another version.
+        Reply::Unknown => None,
+    };
+    match meet(me, running.as_ref()) {
+        Meeting::Show => {
+            if let Reply::Done(_) = imp::ask(address, Request::Show) {
+                return Claim::AlreadyRunning;
+            }
+        }
+        Meeting::TakeOver => {
+            let what = running.map_or_else(|| "an older version".to_string(), |r| r.to_string());
+            match imp::ask(address, Request::Quit) {
+                Reply::Done(_) => {
+                    log::info!("replacing the running Sounds Good ({what}) with this one ({me})");
+                    if !wait_until_gone(address) {
+                        log::warn!("the Sounds Good this one replaces is slow to quit; starting all the same");
+                    }
+                }
+                // Older than 0.4.1, which cannot be asked to quit: show it,
+                // as before.
+                Reply::Unknown => {
+                    log::warn!("the running Sounds Good is too old to be replaced; quit it to start this one ({me})");
+                    if let Reply::Done(_) = imp::ask(address, Request::Show) {
+                        return Claim::AlreadyRunning;
+                    }
+                }
+                Reply::Nobody => {}
+            }
+        }
     }
-    match imp::listen(address, remote.clone()) {
+    listen(address, remote, me)
+}
+
+fn listen(address: &Path, remote: &Remote, me: &Identity) -> Claim {
+    match imp::listen(address, remote.clone(), me.clone()) {
         Ok(listening) => Claim::First(Some(listening)),
         Err(e) => {
             log::warn!("a second launch will not find this one ({}): {e}", address.display());
             Claim::First(None)
         }
+    }
+}
+
+/// Which program a copy is: its version, and where it was started from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Identity {
+    version: String,
+    /// The program's path, as text on one line.
+    program: String,
+}
+
+impl Identity {
+    fn new(version: &str, program: &Path) -> Self {
+        // Control characters would break the line it is sent on; a path
+        // with one is never the only difference between two copies.
+        let program = program
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_control() { char::REPLACEMENT_CHARACTER } else { c })
+            .collect();
+        Self {
+            version: version.to_string(),
+            program,
+        }
+    }
+
+    /// This program. Its path is followed to the file itself, so that the
+    /// same file started by another name (a link, other letter case on
+    /// Windows) is still the same program.
+    fn this() -> Self {
+        let program = crate::login::program()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .unwrap_or_default();
+        Self::new(env!("CARGO_PKG_VERSION"), &program)
+    }
+
+    /// As [`std::fmt::Display`] writes it: the version, a space, the path.
+    fn parse(text: &str) -> Option<Self> {
+        let (version, program) = text.split_once(' ')?;
+        (!version.is_empty()).then(|| Self {
+            version: version.to_string(),
+            program: program.to_string(),
+        })
+    }
+}
+
+impl std::fmt::Display for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.version, self.program)
+    }
+}
+
+/// What a launch does about the copy that is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meeting {
+    /// Ask it to show its window, and exit: the same program was opened again.
+    Show,
+    /// Ask it to quit, and run instead: another version (an update), or a
+    /// copy elsewhere.
+    TakeOver,
+}
+
+/// What launch `me` does about the copy that is running: `running` is who
+/// that is, `None` for a copy too old to say (so another version).
+fn meet(me: &Identity, running: Option<&Identity>) -> Meeting {
+    match running {
+        Some(running) if running == me => Meeting::Show,
+        _ => Meeting::TakeOver,
     }
 }
 
@@ -100,21 +207,33 @@ pub fn quit_running() -> bool {
     let Some(address) = imp::address() else {
         return false;
     };
-    if !imp::ask(&address, Request::Quit) {
+    if !matches!(imp::ask(&address, Request::Quit), Reply::Done(_)) {
         return false;
     }
-    // Its address goes when it has finished.
+    wait_until_gone(&address);
+    true
+}
+
+/// Waits, [`QUIT_PATIENCE`] at most, until the copy at `address` that was
+/// asked to quit has: its address goes when it has finished, or nobody
+/// answers there any more if it ended without tidying up. Whether it did.
+fn wait_until_gone(address: &Path) -> bool {
     let deadline = Instant::now() + QUIT_PATIENCE;
-    while address.exists() && Instant::now() < deadline {
+    loop {
+        if !address.exists() || imp::ask(address, Request::Identify) == Reply::Nobody {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    true
 }
 
 /// How long either side waits for the other.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// How long a copy asked to quit may take.
-const QUIT_PATIENCE: Duration = Duration::from_secs(5);
+const QUIT_PATIENCE: Duration = Duration::from_secs(10);
 const ANSWER: &str = "ok";
 
 /// What a later launch asks of the running copy.
@@ -122,33 +241,60 @@ const ANSWER: &str = "ok";
 enum Request {
     /// Show the window: the program was opened again.
     Show,
-    /// Quit: the program is being removed from the computer.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    /// Quit: another version is starting, or the program is being removed
+    /// from the computer. Known since 0.4.1.
     Quit,
+    /// Say which program it is ([`Identity`]), to tell an update from the
+    /// program opened again. Copies older than this do not answer it.
+    Identify,
 }
 
 impl Request {
-    const ALL: [Request; 2] = [Request::Show, Request::Quit];
+    const ALL: [Request; 3] = [Request::Show, Request::Quit, Request::Identify];
 
     fn word(self) -> &'static str {
         match self {
             Request::Show => "show",
             Request::Quit => "quit",
+            Request::Identify => "identify",
         }
     }
 }
 
-/// Asks the copy at the other end of `stream` for something.
-fn request<S: Read + Write>(mut stream: S, key: &str, what: Request) -> bool {
-    if writeln!(stream, "{key}{}", what.word()).is_err() {
-        return false;
-    }
-    let mut answer = String::new();
-    BufReader::new(stream).read_line(&mut answer).is_ok() && answer.trim() == ANSWER
+/// How the running copy answered a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reply {
+    /// Nobody did: no copy is running there (or none that answers in time).
+    Nobody,
+    /// A copy hung up without answering: one that does not know the request.
+    Unknown,
+    /// Done; what it said after "ok", if anything.
+    Done(String),
 }
 
-/// Answers one request from a later launch.
-fn serve<S: Read + Write>(mut stream: S, key: &str, remote: &Remote) {
+/// Asks the copy at the other end of `stream` for something.
+fn request<S: Read + Write>(mut stream: S, key: &str, what: Request) -> Reply {
+    if writeln!(stream, "{key}{}", what.word()).is_err() {
+        return Reply::Nobody;
+    }
+    let mut answer = String::new();
+    match BufReader::new(stream).read_line(&mut answer) {
+        Ok(_) => {
+            let answer = answer.trim_end_matches(['\n', '\r']);
+            match answer.strip_prefix(ANSWER) {
+                Some("") => Reply::Done(String::new()),
+                Some(rest) if rest.starts_with(' ') => Reply::Done(rest[1..].to_string()),
+                _ => Reply::Unknown,
+            }
+        }
+        // Windows can end a connection closed without an answer this way.
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => Reply::Unknown,
+        Err(_) => Reply::Nobody,
+    }
+}
+
+/// Answers one request from a later launch; `me` is this copy.
+fn serve<S: Read + Write>(mut stream: S, key: &str, remote: &Remote, me: &Identity) {
     let mut line = String::new();
     if BufReader::new(&mut stream).read_line(&mut line).is_err() {
         return;
@@ -163,8 +309,12 @@ fn serve<S: Read + Write>(mut stream: S, key: &str, remote: &Remote) {
             remote.send(Command::Show);
         }
         Request::Quit => {
-            log::info!("asked to quit: Sounds Good is being removed");
+            log::info!("asked to quit: another version is starting, or Sounds Good is being removed");
             remote.send(Command::Quit);
+        }
+        Request::Identify => {
+            let _ = writeln!(stream, "{ANSWER} {me}");
+            return;
         }
     }
     let _ = writeln!(stream, "{ANSWER}");
@@ -197,16 +347,16 @@ mod imp {
         Some(dir.join("sounds-good.sock"))
     }
 
-    pub fn ask(address: &Path, what: Request) -> bool {
+    pub fn ask(address: &Path, what: Request) -> Reply {
         let Ok(stream) = UnixStream::connect(address) else {
-            return false;
+            return Reply::Nobody;
         };
         let _ = stream.set_read_timeout(Some(PATIENCE));
         let _ = stream.set_write_timeout(Some(PATIENCE));
         request(stream, "", what)
     }
 
-    pub fn listen(address: &Path, remote: Remote) -> std::io::Result<Listening> {
+    pub fn listen(address: &Path, remote: Remote, me: Identity) -> std::io::Result<Listening> {
         if let Some(dir) = address.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -217,7 +367,7 @@ mod imp {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(PATIENCE));
                 let _ = stream.set_write_timeout(Some(PATIENCE));
-                serve(stream, "", &remote);
+                serve(stream, "", &remote, &me);
             }
         })?;
         Ok(Listening {
@@ -247,24 +397,24 @@ mod tcp {
         directories::ProjectDirs::from("", "", "sounds-good").map(|d| d.data_local_dir().join("instance"))
     }
 
-    pub fn ask(file: &Path, what: Request) -> bool {
+    pub fn ask(file: &Path, what: Request) -> Reply {
         let Ok(text) = std::fs::read_to_string(file) else {
-            return false;
+            return Reply::Nobody;
         };
         let mut words = text.split_whitespace();
         let (Some(Ok(port)), Some(key)) = (words.next().map(str::parse::<u16>), words.next()) else {
-            return false;
+            return Reply::Nobody;
         };
         let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let Ok(stream) = TcpStream::connect_timeout(&at, PATIENCE) else {
-            return false;
+            return Reply::Nobody;
         };
         let _ = stream.set_read_timeout(Some(PATIENCE));
         let _ = stream.set_write_timeout(Some(PATIENCE));
         request(stream, &format!("{key} "), what)
     }
 
-    pub fn listen(file: &Path, remote: Remote) -> std::io::Result<Listening> {
+    pub fn listen(file: &Path, remote: Remote, me: Identity) -> std::io::Result<Listening> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let key = new_key();
@@ -279,7 +429,7 @@ mod tcp {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(PATIENCE));
                 let _ = stream.set_write_timeout(Some(PATIENCE));
-                serve(stream, &key, &remote);
+                serve(stream, &key, &remote, &me);
             }
         })?;
         Ok(Listening {
@@ -307,11 +457,11 @@ mod imp {
         None
     }
 
-    pub fn ask(_: &Path, _: Request) -> bool {
-        false
+    pub fn ask(_: &Path, _: Request) -> Reply {
+        Reply::Nobody
     }
 
-    pub fn listen(_: &Path, _: Remote) -> std::io::Result<Listening> {
+    pub fn listen(_: &Path, _: Remote, _: Identity) -> std::io::Result<Listening> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
@@ -357,23 +507,205 @@ mod tests {
         assert_eq!(commands.recv_timeout(Duration::from_secs(2)), Ok(Command::Show));
     }
 
+    fn identity(version: &str, program: &str) -> Identity {
+        Identity::new(version, Path::new(program))
+    }
+
+    /// This build, from where the tests run it.
+    fn me() -> Identity {
+        identity("0.5.0", "/opt/sounds-good/sounds-good")
+    }
+
+    #[test]
+    fn the_same_program_is_shown_another_takes_over() {
+        let me = me();
+        assert_eq!(meet(&me, Some(&me.clone())), Meeting::Show);
+        // An update, unpacked in place or elsewhere.
+        assert_eq!(
+            meet(&me, Some(&identity("0.4.2", "/opt/sounds-good/sounds-good"))),
+            Meeting::TakeOver
+        );
+        assert_eq!(
+            meet(&me, Some(&identity("0.4.2", "/home/me/Downloads/sounds-good"))),
+            Meeting::TakeOver
+        );
+        // Going back to an earlier version is that version's to decide; a
+        // later one running is replaced all the same.
+        assert_eq!(
+            meet(&me, Some(&identity("0.6.0", "/opt/sounds-good/sounds-good"))),
+            Meeting::TakeOver
+        );
+        // The same version, unpacked twice.
+        assert_eq!(
+            meet(&me, Some(&identity("0.5.0", "/home/me/Downloads/sounds-good"))),
+            Meeting::TakeOver
+        );
+        // Older than the question of who it is.
+        assert_eq!(meet(&me, None), Meeting::TakeOver);
+    }
+
+    #[test]
+    fn an_identity_goes_on_one_line() {
+        let spaced = identity("0.5.0", r"C:\Users\Jo Doe\Sounds Good 0.5.0\sounds-good.exe");
+        assert_eq!(
+            spaced.to_string(),
+            r"0.5.0 C:\Users\Jo Doe\Sounds Good 0.5.0\sounds-good.exe"
+        );
+        assert_eq!(Identity::parse(&spaced.to_string()), Some(spaced));
+
+        let odd = identity("0.5.0", "/tmp/a\nb\rc/sounds-good");
+        assert!(!odd.to_string().contains(['\n', '\r']));
+        assert_eq!(Identity::parse(&odd.to_string()), Some(odd));
+
+        let nowhere = identity("0.5.0", "");
+        assert_eq!(Identity::parse(&nowhere.to_string()), Some(nowhere));
+
+        assert_eq!(Identity::parse(""), None);
+        assert_eq!(Identity::parse("0.5.0"), None);
+        assert_eq!(Identity::parse(" /opt/sounds-good"), None);
+    }
+
+    #[test]
+    fn this_program_is_itself() {
+        let this = Identity::this();
+        assert_eq!(this.version, env!("CARGO_PKG_VERSION"));
+        assert!(!this.program.is_empty());
+        assert_eq!(meet(&this, Some(&Identity::this())), Meeting::Show);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_second_launch_shows_the_first() {
         let dir = scratch("unix");
         let address = dir.join("sounds-good.sock");
         let (first, commands) = Remote::new();
-        let Claim::First(Some(listening)) = claim_at(&address, &first) else {
+        let Claim::First(Some(listening)) = claim_at(&address, &first, &me()) else {
             panic!("the first launch should listen");
         };
         let (second, _) = Remote::new();
-        assert!(matches!(claim_at(&address, &second), Claim::AlreadyRunning));
+        assert!(matches!(claim_at(&address, &second, &me()), Claim::AlreadyRunning));
         expect_show(&commands);
+        assert!(commands.recv_timeout(Duration::from_millis(200)).is_err());
 
         // Once the first is gone, the next launch takes over.
         drop(listening);
         assert!(!address.exists());
-        assert!(matches!(claim_at(&address, &second), Claim::First(Some(_))));
+        assert!(matches!(claim_at(&address, &second, &me()), Claim::First(Some(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs a copy that is `running`, as the program would: until it is
+    /// asked to quit, then it goes, which takes a moment. What it was asked.
+    fn run_copy(address: &Path, running: &Identity) -> Receiver<Command> {
+        let (remote, commands) = Remote::new();
+        let Claim::First(Some(listening)) = claim_at(address, &remote, running) else {
+            panic!("the first launch should listen");
+        };
+        let (asked, asked_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(command) = commands.recv() {
+                let _ = asked.send(command);
+                if command == Command::Quit {
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(listening);
+                    return;
+                }
+            }
+        });
+        asked_rx
+    }
+
+    #[test]
+    fn another_version_or_copy_takes_over() {
+        for (name, other) in [
+            ("version", identity("0.4.2", "/opt/sounds-good/sounds-good")),
+            ("path", identity("0.5.0", "/home/me/Downloads/sounds-good")),
+        ] {
+            let dir = scratch(&format!("take-over-{name}"));
+            let address = dir.join("instance");
+            let asked = run_copy(&address, &other);
+
+            let (remote, commands) = Remote::new();
+            let Claim::First(Some(_listening)) = claim_at(&address, &remote, &me()) else {
+                panic!("another {name} should be replaced");
+            };
+            assert_eq!(asked.recv_timeout(Duration::from_secs(2)), Ok(Command::Quit), "{name}");
+            // It went before this one took its place, and was not asked to show.
+            assert!(asked.recv_timeout(Duration::from_secs(2)).is_err(), "{name}");
+            assert_eq!(imp::ask(&address, Request::Identify), Reply::Done(me().to_string()));
+            assert!(commands.try_recv().is_err());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A copy of an earlier version, which knows only the requests `knows`:
+    /// it answers those, hangs up on others, and on "quit" goes, after a
+    /// moment. What it was asked, of what it knows.
+    fn earlier_copy(address: &Path, knows: &'static [&'static str]) -> Receiver<&'static str> {
+        fn serve_as_earlier<S: Read + Write>(mut stream: S, key: &str, knows: &[&'static str]) -> Option<&'static str> {
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).ok()?;
+            let word = knows.iter().find(|w| line.trim_end() == format!("{key}{w}"))?;
+            writeln!(stream, "{ANSWER}").ok()?;
+            Some(word)
+        }
+        let (asked, asked_rx) = mpsc::channel();
+        let address = address.to_path_buf();
+        std::fs::create_dir_all(address.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        let (listener, key) = (std::os::unix::net::UnixListener::bind(&address).unwrap(), "");
+        #[cfg(windows)]
+        let (listener, key) = {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::fs::write(&address, format!("{port} 0123456789abcdef\n")).unwrap();
+            (listener, "0123456789abcdef ")
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let Some(word) = serve_as_earlier(stream, key, knows) else {
+                    continue;
+                };
+                let _ = asked.send(word);
+                if word == "quit" {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = std::fs::remove_file(&address);
+                    return;
+                }
+            }
+        });
+        asked_rx
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_earlier_version_is_asked_to_quit() {
+        let dir = scratch("earlier");
+        let address = dir.join("instance");
+        // 0.4.1 knows "show" and "quit", not "identify".
+        let asked = earlier_copy(&address, &["show", "quit"]);
+        let (remote, commands) = Remote::new();
+        let Claim::First(Some(_listening)) = claim_at(&address, &remote, &me()) else {
+            panic!("an earlier version should be replaced");
+        };
+        assert_eq!(asked.recv_timeout(Duration::from_secs(2)), Ok("quit"));
+        assert!(asked.recv_timeout(Duration::from_millis(200)).is_err());
+        assert_eq!(imp::ask(&address, Request::Identify), Reply::Done(me().to_string()));
+        assert!(commands.try_recv().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_version_that_cannot_quit_is_shown_as_before() {
+        let dir = scratch("earliest");
+        let address = dir.join("instance");
+        // Up to 0.4.0, a copy knew only "show".
+        let asked = earlier_copy(&address, &["show"]);
+        let (remote, _) = Remote::new();
+        assert!(matches!(claim_at(&address, &remote, &me()), Claim::AlreadyRunning));
+        assert_eq!(asked.recv_timeout(Duration::from_secs(2)), Ok("show"));
+        assert!(address.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -387,10 +719,10 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&address).unwrap());
         assert!(address.exists());
         let (remote, commands) = Remote::new();
-        let Claim::First(Some(_listening)) = claim_at(&address, &remote) else {
+        let Claim::First(Some(_listening)) = claim_at(&address, &remote, &me()) else {
             panic!("a dead socket should be replaced");
         };
-        assert!(imp::ask(&address, Request::Show));
+        assert_eq!(imp::ask(&address, Request::Show), Reply::Done(String::new()));
         expect_show(&commands);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -400,24 +732,27 @@ mod tests {
         let dir = scratch("tcp");
         let file = dir.join("instance");
         let (remote, commands) = Remote::new();
-        let listening = tcp::listen(&file, remote).unwrap();
-        assert!(tcp::ask(&file, Request::Show));
+        let listening = tcp::listen(&file, remote, me()).unwrap();
+        assert_eq!(tcp::ask(&file, Request::Identify), Reply::Done(me().to_string()));
+        assert_eq!(tcp::ask(&file, Request::Show), Reply::Done(String::new()));
         expect_show(&commands);
-        // Removing the program asks the running copy to quit.
-        assert!(tcp::ask(&file, Request::Quit));
+        // Removing the program, or another version starting, asks the
+        // running copy to quit.
+        assert_eq!(tcp::ask(&file, Request::Quit), Reply::Done(String::new()));
         assert_eq!(commands.recv_timeout(Duration::from_secs(2)), Ok(Command::Quit));
 
         // A wrong key is ignored.
         let text = std::fs::read_to_string(&file).unwrap();
         let port = text.split_whitespace().next().unwrap();
         std::fs::write(&file, format!("{port} 0123456789abcdef\n")).unwrap();
-        assert!(!tcp::ask(&file, Request::Show));
-        assert!(!tcp::ask(&file, Request::Quit));
+        for what in Request::ALL {
+            assert_eq!(tcp::ask(&file, what), Reply::Unknown);
+        }
         assert!(commands.recv_timeout(Duration::from_millis(200)).is_err());
 
         drop(listening);
         assert!(!file.exists());
-        assert!(!tcp::ask(&file, Request::Show));
+        assert_eq!(tcp::ask(&file, Request::Show), Reply::Nobody);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

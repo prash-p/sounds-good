@@ -11,6 +11,9 @@
 #     the processing, picks presets, opens the window and quits, also while
 #     there is no window,
 #   * a start with --background (the login item) processes without a window,
+#   * a copy from another place (an update unpacked elsewhere) replaces a
+#     running copy instead of showing its window: that one quits, and the
+#     new one runs with its window and its own panel icon,
 #   * with "keep running" off, closing the window quits,
 #   * quitting restores the previous default output.
 #
@@ -78,6 +81,7 @@ close_window() {
 }
 running() { kill -0 "$APP" 2>/dev/null; }
 stopped() { ! running; }
+gone() { ! kill -0 "$1" 2>/dev/null; }
 default_is() { pactl get-default-sink | grep -qx "$1"; }
 devices() { pactl list short sinks | grep -c 'sounds-good' || true; }
 launch() { # launch LOGNAME [ARGS...]: the copy that should keep running
@@ -181,6 +185,36 @@ wait_for "the window" has_window
 ok "--background processes without a window until opened"
 click "Quit"
 wait_for "the program to quit" stopped
+
+# --- An update: the login item's copy runs, and a copy unpacked elsewhere is
+# opened. It replaces the running one rather than showing its window.
+UPDATE="$WORK/update/sounds-good"
+mkdir -p "$(dirname "$UPDATE")"
+cp "$BIN" "$UPDATE"
+launch app-old --background
+wait_for "Sounds Good to become the default" default_is sounds-good
+OLD=$APP
+PIDS+=("$OLD")
+"$UPDATE" > "$WORK/app-update.log" 2>&1 &
+APP=$!
+wait_for "the running copy to quit" gone "$OLD"
+grep -q 'asked to quit' "$WORK/app-old.log" || fail "the running copy was not asked to quit"
+grep -q 'replacing the running Sounds Good' "$WORK/app-update.log" || fail "the update did not say it replaced it"
+wait_for "the window of the update" has_window
+running || fail "the update did not keep running"
+wait_for "Sounds Good to become the default" default_is sounds-good
+[ "$(devices)" = 1 ] || fail "$(devices) Sounds Good devices; expected 1"
+wait_for "the update's panel icon" sh -c "[ -n \"\$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.ListNames | grep -o 'org.kde.StatusNotifierItem-$APP-')\" ]"
+ok "a copy from elsewhere replaced the running one"
+
+timeout 10 "$UPDATE" > "$WORK/app-second.log" 2>&1 || fail "opening the update again did not exit by itself"
+running || fail "opening the update again replaced it"
+ok "opening the same copy again leaves it running"
+
+click "Quit"
+wait_for "the program to quit" stopped
+wait_for "the previous default to come back" default_is fake_speakers
+ok "quitting the update restores the previous default"
 
 # --- Closing quits when asked to.
 sed -i 's/^keep_running = true/keep_running = false/' "$SETTINGS"

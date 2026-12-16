@@ -252,9 +252,11 @@ Good to know:
   it puts all of that back.
 - **Driver updates** can rewrite a device's effects and take Sounds Good out. The window then says
   so and offers to set it up again.
-- **Updating Sounds Good.** Quit the old version, then unpack the new one and run it. When its
-  window opens, it puts its own part of the audio engine in place; Windows asks for permission
-  again for that. If it starts at login, it now starts the new version.
+- **Updating Sounds Good.** Unpack the new version and run it. If the old one is running, in the
+  notification area for instance, it quits and the new one takes its place (a version before 0.4.1
+  cannot be asked to: quit that one first). When its window opens, it puts its own part of the
+  audio engine in place; Windows asks for permission again for that. If it starts at login, it now
+  starts the new version.
 - **Exclusive mode.** A program that takes a device for itself (some music players' "WASAPI
   exclusive" or ASIO output) bypasses Windows' audio engine with all its effects, this one
   included.
@@ -302,10 +304,11 @@ Run it without arguments for the window. Settings are saved as you change them.
 **Closing the window does not stop it.** The sound stays processed, and an icon stays in the
 notification area by the clock (Windows; perhaps behind the ^ arrow), in the menu bar (macOS) or
 in the panel (Linux). Its menu switches the processing on and off, picks a preset, opens the
-window and quits. Opening Sounds Good again also brings the window back; it never runs twice. To
-stop it, use *Quit*: in the icon's menu, at the bottom of the window, or ⌘Q on macOS. If you would
-rather have the window's close button quit, untick *Startup and background › Keep processing when
-the window is closed*.
+window and quits. Opening Sounds Good again also brings the window back; it never runs twice.
+Opening another version, or a copy in another folder, replaces the one running instead: that is
+how an update starts. To stop it, use *Quit*: in the icon's menu, at the bottom of the window, or
+⌘Q on macOS. If you would rather have the window's close button quit, untick *Startup and
+background › Keep processing when the window is closed*.
 
 *Startup and background › Start at login* starts it whenever you log in, processing, with only the
 icon showing. Your system lists it with the others that start at login, and you can switch it off
@@ -407,8 +410,9 @@ and the two-device route were tested by hand. `tests/e2e/linux-background.sh` ru
 a virtual display and checks that closing it keeps the sound processed, that opening the program
 again brings the window back instead of starting a second copy, that the panel icon's menu works
 with and without the window (driven over D-Bus the way a panel does), that a start with
-`--background` (the login item) processes without a window, and that quitting restores the
-previous default output. The icon has not yet been looked at in a real desktop's panel.
+`--background` (the login item) processes without a window, that a copy of the program in another
+folder replaces a running one (which quits) instead, and that quitting restores the previous
+default output. The icon has not yet been looked at in a real desktop's panel.
 
 **macOS: tested end to end on a hosted Mac (macOS 15, Apple silicon).**
 `tests/e2e/macos-tap.sh` installs BlackHole as a stand-in for loudspeakers that can be recorded,
