@@ -40,11 +40,22 @@ pub fn follow_this_program() -> anyhow::Result<bool> {
 /// the temporary folder (where Windows runs a program opened inside a zip
 /// file), nor, on macOS, moved by the system.
 fn lasting(program: &Path) -> bool {
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if real(program).starts_with(real(&std::env::temp_dir())) {
         return false;
     }
     !(cfg!(target_os = "macos") && moved_by_macos(program))
+}
+
+/// A path with its links (and on Windows its short names, as in
+/// `C:\Users\RUNNER~1`) resolved as far as it exists, and the rest as it is,
+/// so that two paths to one place compare equal whether or not they exist.
+fn real(path: &Path) -> PathBuf {
+    for known in path.ancestors() {
+        if let Ok(resolved) = std::fs::canonicalize(known) {
+            return resolved.join(path.strip_prefix(known).unwrap_or(Path::new("")));
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Opened from the Downloads folder or a disk image, macOS runs a copy of
@@ -625,6 +636,23 @@ mod tests {
             &std::env::temp_dir().join("Temp1_sounds-good.zip").join("sounds-good")
         ));
         assert!(lasting(Path::new("/opt/sounds-good/sounds-good")));
+    }
+
+    /// A link stands in for Windows' short names, which the tests cannot make.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_resolves_as_far_as_it_exists() {
+        let dir = std::env::temp_dir().join(format!("sounds-good-login-{}", std::process::id()));
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let resolved = std::fs::canonicalize(&target).unwrap();
+        let through_link = real(&link.join("Temp1_sounds-good.zip").join("sounds-good"));
+        let folder = real(&link);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(through_link, resolved.join("Temp1_sounds-good.zip").join("sounds-good"));
+        assert!(through_link.starts_with(folder));
     }
 
     #[test]
